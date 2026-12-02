@@ -159,6 +159,8 @@ def jinja_env(templates_dir: Path) -> Environment:
     env.globals["viridis_color"] = viridis_color
     env.globals["heatmap_cell_style"] = heatmap_cell_style
     env.globals["OKABE_ITO"] = OKABE_ITO
+    env.filters["late_run"] = coverage_mod.late_run_sentence
+    env.globals["LATE_WINDOW_HOURS"] = coverage_mod.LATE_WINDOW_HOURS
     return env
 
 
@@ -467,9 +469,23 @@ def _coverage_readme_section(wc: "coverage_mod.WeekCoverage | None") -> str:
     travel with them, not only sit on the HTML page. Empty when the week
     has nothing to disclose.
     """
-    if wc is None or not wc.has_disclosures:
+    if wc is None or not (wc.has_disclosures or wc.late_cells):
         return ""
     lines = ["## Coverage", ""]
+    if wc.late_cells:
+        # First, because it qualifies every number below it: the data is
+        # complete and real, but was not captured at the scheduled time.
+        lines.append(
+            "CAPTURED LATE. Some of this week's data was not captured at the "
+            "scheduled time (Monday 04:00 US Central). A run that fails for an "
+            "operational reason may run, or be completed, up to "
+            f"{coverage_mod.LATE_WINDOW_HOURS} hours later; every sample keeps "
+            "its real capture time in responses.jsonl.gz (captured_at)."
+        )
+        for c in wc.late_cells:
+            for r in c.late_runs:
+                lines.append(f"- {c.model_id}: {coverage_mod.late_run_sentence(r)}.")
+        lines.append("")
     if wc.partial:
         lines.append(
             "PARTIAL WEEK. The run did not finish; these files hold what it "

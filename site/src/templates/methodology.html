@@ -139,6 +139,72 @@
     baseline rather than an exception.
   </p>
 
+  <p id="schedule">
+    <strong>Schedule.</strong> Every model on a week&rsquo;s roster is
+    sampled in one run, scheduled for Monday 04:00 US Central (10:00 UTC
+    in winter, 09:00 UTC in summer). The run is labelled with the ISO
+    week that ended just before it, so the run of Monday 2026-12-07 is
+    <code>2026-W49</code>. Every sample also records its own capture
+    time, <code>captured_at</code>, in the raw data.
+  </p>
+
+  <p id="late-runs">
+    <strong>Late runs.</strong> Sometimes the scheduled run fails for an
+    operational reason rather than a measurement one: no cloud capacity
+    for the sampling machine, an empty provider balance, a timeout, or
+    the shared machine being busy. From <code>2026-W49</code>, such a run
+    may still start, or be completed, up to
+    <strong>{{ LATE_WINDOW_HOURS }} hours</strong> after its scheduled
+    time. A run that could not start is retried automatically every
+    three hours inside that window. When the window closes the week is
+    closed: anything still missing is recorded as lost in the
+    <a href="#data-gaps">gap ledger</a> and is never sampled later.
+  </p>
+  <ul>
+    <li>A late run is only ever started because a run failed, never
+      because of what a week&rsquo;s results look like. The retries are
+      automatic and are triggered by a failure recorded before any data
+      exists, so nobody chooses which weeks get a second attempt.</li>
+    <li>A late run keeps the week&rsquo;s label, and every sample keeps
+      its real capture time.</li>
+    <li>Completing a run that partly failed re-runs whole
+      (prompt&nbsp;&times;&nbsp;model) cells, so a cell never mixes samples
+      captured on different days.</li>
+    <li>Any week holding samples from a run that began more than an hour
+      after its scheduled time is marked <strong>Captured late</strong>
+      on its <a href="/data/">data page</a>, on the page of each model it
+      affects, in the <a href="/data/coverage/">coverage table</a>, and in
+      the README that ships with the week&rsquo;s files. The mark is
+      computed from the run log on every build, so it cannot be left
+      off.</li>
+  </ul>
+  <p>
+    Why a late sample is better than none: providers change their models
+    in steps, at times nobody announces. A late sample can move the week
+    in which a step shows up by at most the delay, and it never hides a
+    step or counts one twice. A missing week merges two weeks into one,
+    so a change in that span cannot be placed in either. The local
+    control models are frozen, so their output does not depend on the
+    date and the noise floor they measure is unaffected. The
+    {{ LATE_WINDOW_HOURS }}-hour limit keeps every run at least four days
+    from the next scheduled one, so two weeks are never sampled a day
+    apart.
+  </p>
+  <p class="muted">
+    Until December 2026 the stated rule was that a failed week was never
+    re-sampled. Two weeks were nonetheless partly re-sampled late before
+    this rule existed: <code>2026-W42</code>, where a run 19 hours late
+    added 316 Opus samples (292 of them for
+    <code>claude-opus-5</code>), and <code>2026-W45</code>, where a run 65
+    hours late added 188 <code>gpt-6-astra</code> samples after an empty
+    provider balance was topped up. <code>2026-W45</code> was disclosed in
+    the gap ledger at the time; <code>2026-W42</code> was not disclosed
+    anywhere until the late mark was introduced. <code>2026-W33</code>
+    started 7 hours late on its scheduled day. All three now carry the
+    mark. The change is announced in
+    <a href="/reports/2026-12-02-late-runs/">a report</a>.
+  </p>
+
   <p id="roster-changes">
     <strong>Roster changes.</strong> From October 2026, when a
     provider&rsquo;s flagship changes, the new model starts a new series
@@ -149,8 +215,8 @@
     <a href="/reports/">report</a>. Earlier changes did not follow this
     rule: they had no overlap week and no notice, and are listed last
     below so the full record is in one place. Weeks below are run labels:
-    a run is labelled with the ISO week that ended the day before it
-    starts.
+    a run is labelled with the ISO week that ended just before its
+    scheduled Monday (see <a href="#schedule">schedule</a>).
   </p>
   <dl class="metric-glossary">
     <dt>2026-10-20 &middot; <code>qwen3.6:27b</code> added</dt>
@@ -387,9 +453,11 @@
   <p>
     Weeks where a scheduled runner produced no samples, or fewer than
     it should have, are listed here rather than silently interpolated,
-    and so are weeks where a metric (such as stance) was not measured. Backfilling after the fact is not
-    done: a sample taken later is not a sample taken that week, and the
-    local-baseline noise floor depends on real-time capture.
+    and so are weeks where a metric (such as stance) was not measured.
+    A week that is still missing when its
+    <a href="#late-runs">late window</a> closes is never filled in
+    afterwards: a sample taken a week or a month later would carry that
+    later model&rsquo;s behavior under the earlier week&rsquo;s label.
   </p>
   <p>
     A week in which <em>nothing</em> ran is shown, not closed up. It
@@ -480,10 +548,12 @@
   </p>
 
   <p>
-    None of these weeks was re-sampled. A run today would carry
-    today&rsquo;s model behavior under an earlier label, which is
-    precisely the substitution this record exists to make visible.
-    Lost weeks stay empty, and partial weeks stay partial.
+    None of these weeks was re-sampled, and none will be: all of them
+    are long past their <a href="#late-runs">late window</a>, and a run
+    today would carry today&rsquo;s model behavior under a label from
+    months ago, which is precisely the substitution this record exists
+    to make visible. Lost weeks stay empty, and partial weeks stay
+    partial.
   </p>
 
   <p class="callout">

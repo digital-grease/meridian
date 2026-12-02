@@ -56,10 +56,18 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
 from schema import Manifest
+
+from meridian.sampling.weeks import (
+    LATE_THRESHOLD_HOURS,
+    LATE_WINDOW_HOURS,
+    hours_after_slot,
+    scheduled_slot,
+)
 
 REPO_URL = "https://github.com/digital-grease/meridian"
 
@@ -256,6 +264,12 @@ class CellCoverage:
     reasons: list[str] = field(default_factory=list)
     evidence: list[dict] = field(default_factory=list)
     unexplained: bool = False
+    #: Samples for this cell written by runs that began more than
+    #: ``LATE_THRESHOLD_HOURS`` after the week's scheduled slot, and those
+    #: runs (see ``_late_runs``). Derived from the run log, never from the
+    #: ledger, so a late run cannot go undisclosed by being forgotten.
+    late_samples: int = 0
+    late_runs: list[dict] = field(default_factory=list)
 
     @property
     def key(self) -> str:
@@ -264,6 +278,10 @@ class CellCoverage:
     @property
     def label(self) -> str:
         return STATUS_LABELS[self.status]
+
+    @property
+    def late(self) -> bool:
+        return self.late_samples > 0
 
 
 @dataclass
@@ -320,10 +338,18 @@ class WeekCoverage:
 
     @property
     def has_findings(self) -> bool:
-        return bool(self.notes) or any(
+        return bool(self.notes) or bool(self.late_cells) or any(
             c.status not in ("ok", "not-scheduled") or c.reasons or c.stance_unscored
             for c in self.cells
         )
+
+    @property
+    def late_cells(self) -> list["CellCoverage"]:
+        """Cells holding samples from a run that began late. Shown as a
+        banner on the week's pages, separately from the coverage notice:
+        a late cell can be complete, and its data is real, but the reader
+        has to know it was not captured at the scheduled time."""
+        return [c for c in self.cells if c.late]
 
 
 @dataclass
@@ -394,6 +420,71 @@ def _int(v: object) -> int:
         return int(v or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _parse_ts(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def _late_runs(week_id: str, rows: list[dict]) -> dict[str, list[dict]]:
+    """``provider/model`` -> the late runs that wrote samples for it.
+
+    A run is late when it began more than ``LATE_THRESHOLD_HOURS`` after
+    the week's scheduled slot (``meridian.sampling.weeks``). Each entry is
+    ``{"started_at", "hours_after_slot", "samples"}``, oldest first.
+
+    Rows marked ``recovery`` are skipped: those re-process samples that
+    were captured earlier and archived (2026-W34), so they capture
+    nothing themselves and keep the original run's ``started_at``. Rows
+    that began BEFORE the slot (the 2026-W17 to W19 workstation runs) are
+    not late; they are disclosed in the ledger on their own terms.
+    """
+    out: dict[str, list[dict]] = {}
+    for row in rows:
+        if row.get("recovery"):
+            continue
+        started = _parse_ts(row.get("started_at"))
+        if started is None:
+            continue
+        hours = hours_after_slot(week_id, started)
+        if hours <= LATE_THRESHOLD_HOURS:
+            continue
+        for key, n in (row.get("per_runner_samples") or {}).items():
+            n = _int(n)
+            if n <= 0:
+                continue
+            out.setdefault(str(key), []).append({
+                "started_at": started.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "hours_after_slot": round(hours, 1),
+                "samples": n,
+            })
+    for runs in out.values():
+        runs.sort(key=lambda r: r["started_at"])
+    return out
+
+
+def late_run_sentence(run: dict) -> str:
+    """One late run, in words, for the banners and the README.
+
+    ``"292 samples were captured by a run that began 2026-10-20 03:48
+    UTC, 18 hours after the scheduled run"``.
+    """
+    when = run["started_at"].replace("T", " ")[:16] + " UTC"
+    # Always hours: the late window is stated in hours, so "65 hours"
+    # can be checked against "up to 72 hours" at a glance.
+    h = max(1, round(run["hours_after_slot"]))
+    delay = f"{h} hour{'s' if h != 1 else ''}"
+    n = run["samples"]
+    return (
+        f"{n} sample{'s were' if n != 1 else ' was'} captured by a run that "
+        f"began {when}, {delay} after the scheduled run"
+    )
 
 
 def _week_manifest(manifests_dir: Path | None, week_id: str) -> dict:
@@ -521,6 +612,12 @@ def build_coverage(
         own = _week_manifest(manifests_dir, week)
         stance = _stance_counts(own, stance_axes)
         excluded = _excluded_counts(own)
+        late = _late_runs(week, rows)
+        for key in late:
+            # A late run can be the only thing that ever wrote a model's
+            # samples for the week; it is due either way.
+            roster.add(key)
+            keys.add(key)
 
         cells: list[CellCoverage] = []
         for key in sorted(keys):
@@ -592,6 +689,8 @@ def build_coverage(
                 reasons=reasons,
                 evidence=evidence,
                 unexplained=unexplained,
+                late_samples=sum(r["samples"] for r in late.get(key, [])),
+                late_runs=late.get(key, []),
             ))
 
         notes = [
@@ -651,7 +750,7 @@ def coverage_csv(cov: Coverage) -> str:
         "prompts_total", "samples_published", "samples_expected",
         "samples_logged", "unusable_samples", "rejected_samples",
         "stance_cells", "stance_unscored", "run_log_entry", "reasons",
-        "evidence",
+        "evidence", "late_samples", "late_runs",
     ]
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
@@ -660,6 +759,10 @@ def coverage_csv(cov: Coverage) -> str:
         out = []
         for c in cols:
             v = row.get(c)
+            if c == "late_runs":
+                # "started_at=samples" per late run, e.g.
+                # "2026-10-20T03:48:01Z=292"; the JSONL carries the full dicts.
+                v = [f"{r['started_at']}={r['samples']}" for r in v or []]
             if isinstance(v, list):
                 v = " | ".join(str(x) for x in v)
             elif isinstance(v, bool):

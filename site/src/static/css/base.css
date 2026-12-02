@@ -379,6 +379,18 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-
 .notice h2 { margin-top: 0; font-size: 1.05rem; }
 .notice ul { margin-bottom: 0.5rem; }
 .notice-warn { border-left-color: var(--fg); }
+/* Late-run banner: smaller and quieter than a coverage warning. The
+ * data is complete and real; the reader only needs to know when it was
+ * captured. The text says "Captured late", so the colour is a cue, not
+ * the message. */
+.notice-late {
+  border-left-color: #a68132;
+  padding: 0.5rem 0.85rem;
+  margin: 1rem 0;
+  font-size: 0.92rem;
+}
+.notice-late p { margin: 0.25rem 0; }
+.notice-late ul { margin: 0.25rem 0 0.35rem; }
 
 /* Sample-response drill-down. <details> is used so the receipts are in
  * the HTML and readable with JS off, without burying the metrics under
@@ -677,6 +689,7 @@ caption { text-align: left; color: var(--fg-muted); margin-bottom: 0.3em; }
 .cov-lost          { background: #5c1f1f; color: #f7e5e5; border-color: #8a3636; }
 .cov-scheduled     { background: transparent; color: var(--fg); border-style: dashed; }
 .cov-not-scheduled { background: transparent; color: var(--fg-muted); border-color: transparent; font-weight: 400; }
+.cov-late          { background: transparent; color: var(--fg); border-color: #a68132; font-weight: 400; }
 .table-scroll { overflow-x: auto; max-width: 100%; }
 .coverage-matrix td { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .coverage-week td p { margin: 0 0 0.3em; }

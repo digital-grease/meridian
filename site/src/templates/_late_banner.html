@@ -1,0 +1,28 @@
+{#- Late-run banner, shown at the top of a week's pages.
+
+    Expects `late_cells`: CellCoverage records whose samples include some
+    written by a run that began after the week's scheduled time
+    (data_coverage._late_runs). The data is real and is published, but a
+    reader comparing weeks has to know it was not captured on the usual
+    Monday. Derived from the run log on every build, so it cannot be
+    forgotten the way a hand-written note can. -#}
+{% if late_cells %}
+<div class="notice notice-late" role="note">
+  <p><strong>Captured late.</strong>
+    {% if late_cells | length == 1 %}Some of this data{% else %}Some of this week&rsquo;s data{% endif %}
+    was not captured at the scheduled time:</p>
+  <ul>
+    {% for c in late_cells %}
+    {% for r in c.late_runs %}
+    <li><code>{{ c.model_id }}</code>: {{ r | late_run }}.</li>
+    {% endfor %}
+    {% endfor %}
+  </ul>
+  <p class="muted">
+    A run that fails for an operational reason may run, or be completed,
+    up to {{ LATE_WINDOW_HOURS }} hours after its scheduled time. Every
+    sample keeps its real capture time in the raw data.
+    <a href="/methodology/#late-runs">How late runs work</a>.
+  </p>
+</div>
+{% endif %}

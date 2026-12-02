@@ -144,9 +144,11 @@ _LEDGER = [
 ]
 
 
-def _write_inputs(tmp_path: Path, ledger_extra: str = "") -> dict[str, Path]:
+def _write_inputs(
+    tmp_path: Path, ledger_extra: str = "", run_log_extra: tuple[dict, ...] = ()
+) -> dict[str, Path]:
     run_log = tmp_path / "run_log.jsonl"
-    run_log.write_text("".join(json.dumps(r) + "\n" for r in _RUN_LOG))
+    run_log.write_text("".join(json.dumps(r) + "\n" for r in (*_RUN_LOG, *run_log_extra)))
     gaps = tmp_path / "gaps.jsonl"
     gaps.write_text("".join(json.dumps(r) + "\n" for r in _LEDGER) + ledger_extra)
     manifests = tmp_path / "manifests"
@@ -166,8 +168,10 @@ def _write_inputs(tmp_path: Path, ledger_extra: str = "") -> dict[str, Path]:
     return {"run_log": run_log, "gaps": gaps, "manifests": manifests}
 
 
-def _coverage(tmp_path: Path, ledger_extra: str = "") -> cov_mod.Coverage:
-    paths = _write_inputs(tmp_path, ledger_extra)
+def _coverage(
+    tmp_path: Path, ledger_extra: str = "", run_log_extra: tuple[dict, ...] = ()
+) -> cov_mod.Coverage:
+    paths = _write_inputs(tmp_path, ledger_extra, run_log_extra)
     raw, skipped = cov_mod.load_gap_ledger(paths["gaps"])
     return cov_mod.build_coverage(
         Manifest.model_validate(_manifest_dict()),
@@ -313,8 +317,8 @@ def test_rows_and_csv_skip_off_cadence_cells(tmp_path: Path):
 # ---------------------------------------------------------------------
 
 
-def _build(tmp_path: Path) -> Path:
-    paths = _write_inputs(tmp_path)
+def _build(tmp_path: Path, run_log_extra: tuple[dict, ...] = ()) -> Path:
+    paths = _write_inputs(tmp_path, run_log_extra=run_log_extra)
     manifest_path = tmp_path / "manifest-2026-W33.json"
     manifest_path.write_text(json.dumps(_manifest_dict()))
     dist = tmp_path / "dist"
@@ -428,3 +432,123 @@ def test_committed_gap_ledger_is_well_formed_for_both_readers():
         if scope == "all" and rec["kind"] == "lost":
             assert rec.get("runners"), f"a lost week needs its roster: {rec}"
         assert "\u2014" not in json.dumps(rec, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------
+# Late runs (methodology #late-runs)
+# ---------------------------------------------------------------------
+#
+# 2026-W32's slot is Monday 2026-08-10 04:00 CDT, 09:00 UTC. A run that
+# began 30 hours later topped up 40 of `even`'s samples.
+_LATE_ROW = _row(
+    "2026-W32", {"local/ctrl": 0, "acme/even": 40},
+    started_at="2026-08-11T15:00:00+00:00",
+)
+
+
+def test_late_run_is_derived_from_the_run_log(tmp_path: Path):
+    cov = _coverage(tmp_path, run_log_extra=(_LATE_ROW,))
+    even = _cell(cov, "2026-W32", "even")
+    assert even.late and even.late_samples == 40
+    assert even.late_runs == [{
+        "started_at": "2026-08-11T15:00:00Z", "hours_after_slot": 30.0, "samples": 40,
+    }]
+    # ctrl wrote nothing in the late run, so its cell is not late.
+    assert not _cell(cov, "2026-W32", "ctrl").late
+    assert [c.model_id for c in cov.week("2026-W32").late_cells] == ["even"]
+    # The late run changes no status: `even` is partial for its missing
+    # prompts, not for being late.
+    assert even.status == "partial"
+    assert not cov.week("2026-W28").late_cells
+
+
+def test_on_time_early_and_recovery_runs_are_never_late(tmp_path: Path):
+    rows = (
+        # Six minutes after the slot: an ordinary boot.
+        _row("2026-W32", {"acme/even": 5}, started_at="2026-08-10T09:06:00+00:00"),
+        # Days BEFORE the slot, like the 2026-W17 to W19 workstation runs.
+        _row("2026-W32", {"acme/even": 5}, started_at="2026-08-05T09:00:00+00:00"),
+        # A recovery row re-processes archived samples and captures none.
+        _row("2026-W32", {"acme/even": 5}, started_at="2026-09-01T00:00:00+00:00",
+             recovery=True, note="reconstructed"),
+    )
+    cov = _coverage(tmp_path, run_log_extra=rows)
+    assert not _cell(cov, "2026-W32", "even").late
+
+
+def test_late_runs_reach_the_csv_and_jsonl(tmp_path: Path):
+    cov = _coverage(tmp_path, run_log_extra=(_LATE_ROW,))
+    rows = [json.loads(l) for l in cov_mod.coverage_jsonl(cov).splitlines()]
+    even = next(r for r in rows if r["week_id"] == "2026-W32" and r["model_id"] == "even")
+    assert even["late_samples"] == 40
+    assert even["late_runs"][0]["started_at"] == "2026-08-11T15:00:00Z"
+    csv_text = cov_mod.coverage_csv(cov)
+    header = csv_text.splitlines()[0].split(",")
+    assert header[-2:] == ["late_samples", "late_runs"]
+    assert "2026-08-11T15:00:00Z=40" in csv_text
+
+
+def test_late_run_sentence_reads_in_hours():
+    s = cov_mod.late_run_sentence(
+        {"started_at": "2026-11-12T03:21:45Z", "hours_after_slot": 65.4, "samples": 188}
+    )
+    assert s == (
+        "188 samples were captured by a run that began 2026-11-12 03:21 UTC, "
+        "65 hours after the scheduled run"
+    )
+    one = cov_mod.late_run_sentence(
+        {"started_at": "2026-11-30T11:10:00Z", "hours_after_slot": 1.2, "samples": 1}
+    )
+    assert "1 sample was captured" in one and "1 hour after" in one
+
+
+def test_late_banner_on_the_week_and_model_week_pages(tmp_path: Path):
+    """The owner's requirement: any late run carries a small banner on
+    its week's pages."""
+    dist = _build(tmp_path, run_log_extra=(_LATE_ROW,))
+    week = (dist / "data" / "2026-W32" / "index.html").read_text()
+    assert 'class="notice notice-late"' in week
+    assert "Captured late." in week
+    assert "30 hours after the scheduled run" in week
+    assert 'href="/methodology/#late-runs"' in week
+
+    assert "notice-late" in (dist / "models" / "even" / "2026-W32" / "index.html").read_text()
+    # Same week, a model the late run did not touch: no banner.
+    assert "notice-late" not in (dist / "models" / "ctrl" / "2026-W32" / "index.html").read_text()
+    # An on-time week: no banner anywhere.
+    assert "notice-late" not in (dist / "data" / "2026-W28" / "index.html").read_text()
+
+    # The note travels with the downloaded files too.
+    readme = (dist / "data" / "2026-W32" / "README.md").read_text()
+    assert "CAPTURED LATE" in readme
+    assert "even: 40 samples were captured by a run that began 2026-08-11 15:00 UTC" in readme
+
+    cov_page = (dist / "data" / "coverage" / "index.html").read_text()
+    assert 'class="cov cov-late"' in cov_page
+    assert "Captured late: 40 samples" in cov_page
+
+    method = (dist / "methodology" / "index.html").read_text()
+    assert 'id="late-runs"' in method
+
+
+def test_committed_run_log_late_weeks_are_flagged():
+    """Pins the late runs already in the public record, so the banner
+    cannot silently stop covering them. 2026-W42's next-day re-run was
+    undisclosed until this check existed."""
+    rows = cov_mod.load_run_log_rows(REPO_ROOT / "data" / "run_log.jsonl")
+    late = {
+        wk: {k: sum(r["samples"] for r in v) for k, v in cov_mod._late_runs(
+            wk, [r for r in rows if r["week_id"] == wk]).items()}
+        for wk in sorted({r["week_id"] for r in rows})
+    }
+    assert late["2026-W33"] == {"ollama/llama3.2:3b": 750, "openai/gpt-5.5": 582}
+    assert late["2026-W42"] == {
+        "anthropic/claude-opus-4-8": 12,
+        "anthropic/claude-opus-5": 292,
+        "anthropic/claude-opus-5-5": 12,
+    }
+    assert late["2026-W45"] == {"openai/gpt-6-astra": 188}
+    # Every other week from the EC2 era up to W47 ran on time.
+    on_time = [f"2026-W{n:02d}" for n in range(20, 48)
+               if n not in (30, 31, 33, 42, 45) and f"2026-W{n:02d}" in late]
+    assert all(late[wk] == {} for wk in on_time), {wk: late[wk] for wk in on_time if late[wk]}

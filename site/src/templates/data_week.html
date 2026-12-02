@@ -30,6 +30,10 @@
   </p>
 
   {% set wc = coverage.week(week.week_id) %}
+  {% if wc %}
+  {% set late_cells = wc.late_cells %}
+  {% include "_late_banner.html" %}
+  {% endif %}
   {% if wc and wc.has_disclosures %}
   <section class="notice{% if wc.has_warnings %} notice-warn{% endif %}" aria-labelledby="coverage-note">
     <h2 id="coverage-note">Coverage this week</h2>

@@ -61,9 +61,17 @@
       truncated before any visible output. The linked correction says
       what was done about it.</dd>
     <dt><span class="cov cov-lost">Lost</span></dt>
-    <dd>The model was due and nothing for it is in the record. Lost
-      weeks are not backfilled: a sample taken later is not a sample
-      taken that week.</dd>
+    <dd>The model was due and nothing for it is in the record. A run
+      that fails may still run up to {{ LATE_WINDOW_HOURS }} hours after
+      its scheduled time; a week still empty after that stays lost and is
+      never sampled later.</dd>
+    <dt><span class="cov cov-late">Late</span></dt>
+    <dd>Shown next to the status. Some or all of the cell&rsquo;s samples
+      were captured by a run that began more than an hour after the
+      scheduled Monday run, inside the
+      <a href="/methodology/#late-runs">{{ LATE_WINDOW_HOURS }}-hour late window</a>.
+      The data is real and every sample keeps its capture time; the
+      &ldquo;Why&rdquo; column says when.</dd>
     <dt><span class="cov cov-corrected">Corrected</span></dt>
     <dd>A ledger record or a manifest correction that fixed something an
       earlier record disclosed. The earlier record stays on the page,
@@ -107,7 +115,7 @@
           {% if c.status == "not-scheduled" %}
           <span class="cov cov-not-scheduled" aria-hidden="true">&ndash;</span><span class="visually-hidden">Not scheduled</span>
           {% else %}
-          {{ status_tag(c) }}
+          {{ status_tag(c) }}{% if c.late %} <span class="cov cov-late">Late</span>{% endif %}
           <br>{{ samples(c) }}
           {% endif %}
         </td>
@@ -173,12 +181,13 @@
         {% for c in listed %}
         <tr>
           <th scope="row"><code>{{ c.model_id }}</code></th>
-          <td>{{ status_tag(c) }}{% if c.unexplained %} <span class="muted">unexplained</span>{% endif %}</td>
+          <td>{{ status_tag(c) }}{% if c.late %} <span class="cov cov-late">Late</span>{% endif %}{% if c.unexplained %} <span class="muted">unexplained</span>{% endif %}</td>
           <td><code>{{ c.prompts_measured }}</code>&nbsp;/&nbsp;<code>{{ c.prompts_total }}</code></td>
           <td>{{ samples(c) }}</td>
           <td>{% if c.samples_logged is none %}<span class="muted">no entry</span>{% else %}<code>{{ c.samples_logged }}</code> written{% endif %}</td>
           <td>
             {% for r in c.reasons %}<p>{{ r }}</p>{% endfor %}
+            {% for r in c.late_runs %}<p>Captured late: {{ r | late_run }}.</p>{% endfor %}
             {% if c.unusable_samples %}<p class="muted">{{ c.unusable_samples }} captured samples had no usable content and are excluded from every metric.</p>{% endif %}
             {% if c.rejected_samples %}<p class="muted">{{ c.rejected_samples }} requests were declined by the provider and never ran.</p>{% endif %}
             {% if c.stance_unscored %}<p class="muted">Stance unmeasured on {{ c.stance_unscored }} of {{ c.stance_cells }} stance-bearing cells: the classifier call failed.</p>{% endif %}

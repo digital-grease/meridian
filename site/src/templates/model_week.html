@@ -20,6 +20,12 @@
     Raw samples: <a href="/data/{{ week_id }}/">/data/{{ week_id }}/</a>.
   </p>
 
+  {% set wc = coverage.week(week_id) if (coverage is defined and coverage) else none %}
+  {% if wc %}
+  {% set late_cells = wc.late_cells | selectattr("model_id", "equalto", model.model_id) | list %}
+  {% include "_late_banner.html" %}
+  {% endif %}
+
   <table class="metric-table">
     <caption>All prompts this week, with N=20 per-prompt metrics.</caption>
     <thead>
