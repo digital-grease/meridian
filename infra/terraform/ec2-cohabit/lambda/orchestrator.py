@@ -8,10 +8,26 @@ timeout cannot wait out a 30-90 minute pipeline run. So this Lambda's
 only job is:
 
   1. Try to start the instance, retrying transient capacity errors.
-  2. If it was already running, the cohabit policy says we defer (no
-     backfill) — publish a 'deferred' alert and exit.
+  2. If it was already running, the cohabit policy says we defer:
+     publish a 'deferred' alert and exit. The late-retry schedule (below)
+     tries again.
   3. Otherwise wait for the instance to become SSM-reachable.
-  4. Send the wrapper script via SSM and exit immediately.
+  4. Send the wrapper script via SSM, with the week it samples, and exit
+     immediately.
+
+Late runs (methodology #late-runs, meridian/sampling/weeks.py). A week
+whose scheduled run fails for an operational reason may still be
+sampled up to LATE_WINDOW_HOURS after its slot. The same file serves a
+second function, meridian-late-retry (`late_retry_handler`), fired every
+three hours inside that window. It starts a run only when the week has
+no manifest in S3, the instance is stopped, and fewer than
+MAX_DISPATCHES_PER_WEEK runs have been dispatched for the week. A
+capacity failure there is the expected state of an ongoing outage, so it
+is logged and nothing more: no alert, no raise, no async retry. The
+first alert it sends is the one saying a late run has started. It is a
+separate function, not a second schedule on this one, so the Errors
+alarm, the async-retry config and the Tuesday dead man's switch on
+meridian-orchestrator keep meaning exactly what they meant.
 
 Every exit path alerts, and every terminal exit path also files a
 run-log record for the week it failed to sample. 2026-W30 and 2026-W31
@@ -158,6 +174,39 @@ HANDLER_RESERVE_SECONDS = 20
 # tests); matches the `timeout` in lambda.tf.
 LAMBDA_MAX_RUNTIME_SECONDS = 900
 
+# The weekly slot and the late window. COPIES of meridian/sampling/weeks.py,
+# because this file ships as a standalone zip and cannot import the
+# package. meridian/tests/test_lambda_orchestrator.py asserts the two
+# agree; change both or neither.
+SLOT_TIMEZONE = "America/Chicago"
+SLOT_HOUR = 4
+LATE_WINDOW_HOURS = 72
+LATE_THRESHOLD_HOURS = 1.0
+
+# Late retries start no earlier than this after the slot, so one can never
+# race the scheduled run or its async retries, the last of which lands
+# about 15 minutes after the slot.
+LATE_RETRY_EARLIEST_HOURS = LATE_THRESHOLD_HOURS
+
+# StartInstances budget for one late retry. Short: the next retry is three
+# hours away, and a capacity outage is the normal reason it is running.
+LATE_RETRY_START_BUDGET_SECONDS = int(
+    os.environ.get("LATE_RETRY_START_BUDGET_SECONDS", "120") or "120"
+)
+
+# Cost guard. Counts every dispatch for the week, the scheduled one
+# included, by its SSM Comment. A wrapper that keeps dying before it
+# uploads a manifest would otherwise be re-dispatched every three hours
+# for three days. Capacity failures dispatch nothing and do not count.
+MAX_DISPATCHES_PER_WEEK = int(
+    os.environ.get("MAX_DISPATCHES_PER_WEEK", "3") or "3"
+)
+
+# meridian-reaper recognises meridian's own boots by this Comment
+# (DISPATCH_COMMENT_MATCH in reaper.py), and the late retry counts the
+# week's dispatches by it. Do not rename it without both.
+DISPATCH_COMMENT = "meridian weekly pipeline (fire-and-forget)"
+
 
 class CapacityUnavailable(RuntimeError):
     """AWS had no capacity for the instance within our retry budget."""
@@ -192,17 +241,57 @@ def _alert(subject: str, body: dict[str, Any]) -> None:
 
 
 def _target_week_id(now: datetime | None = None) -> str:
-    """ISO week the run would have sampled.
+    """ISO week a run started at ``now`` samples.
 
     The schedule fires Monday 04:00 America/Chicago, i.e. 09:00 or 10:00
-    UTC on a Monday, and samples the week that just ended. Mirrors
-    `date -u --date='yesterday' +'%G-W%V'` in scripts/run-weekly.sh, which
-    is the value the pipeline itself writes into the run log. Keep the two
-    in step or a failure record will be filed against the wrong week.
+    UTC on a Monday, and samples the week that just ended. Seven days back
+    from any moment of an ISO week lands in the previous ISO week, so a
+    late retry on Tuesday, Wednesday or Thursday names the same week as
+    Monday did. "Yesterday", the old rule, named the NEW week from Tuesday
+    on, so the 2026-11-30 capacity failure could not have been retried
+    under its own label once Monday ended in UTC. Same rule as
+    meridian.sampling.weeks.sampling_week_for, and the week is passed to
+    the wrapper explicitly (WEEK=) so the two cannot disagree.
     """
-    ts = (now or datetime.now(timezone.utc)) - timedelta(days=1)
+    ts = (now or datetime.now(timezone.utc)) - timedelta(days=7)
     iso = ts.isocalendar()
     return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def _utc_offset_hours(local: datetime) -> int:
+    """Offset of SLOT_TIMEZONE from UTC at naive local time ``local``.
+
+    zoneinfo when the runtime has tz data, else the US rule in force since
+    2007 (daylight time from the second Sunday of March to the first
+    Sunday of November, both 02:00 local). Same as weeks.py.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+
+        off = local.replace(tzinfo=ZoneInfo(SLOT_TIMEZONE)).utcoffset()
+        if off is not None:
+            return int(off.total_seconds() // 3600)
+    except Exception:  # noqa: BLE001 - any tz-data failure takes the fallback
+        pass
+    year = local.year
+    march_1 = datetime(year, 3, 1)
+    dst_start = march_1 + timedelta(days=(6 - march_1.weekday()) % 7 + 7, hours=2)
+    nov_1 = datetime(year, 11, 1)
+    dst_end = nov_1 + timedelta(days=(6 - nov_1.weekday()) % 7, hours=2)
+    return -5 if dst_start <= local < dst_end else -6
+
+
+def _scheduled_slot(week_id: str) -> datetime:
+    """UTC time of the scheduled run that samples ``week_id``: the Monday
+    after the week, SLOT_HOUR local."""
+    year_s, _, week_s = week_id.partition("-W")
+    monday = datetime.fromisocalendar(int(year_s), int(week_s), 1) + timedelta(days=7)
+    local = monday.replace(hour=SLOT_HOUR)
+    return (local - timedelta(hours=_utc_offset_hours(local))).replace(tzinfo=timezone.utc)
+
+
+def _late_cutoff(week_id: str) -> datetime:
+    return _scheduled_slot(week_id) + timedelta(hours=LATE_WINDOW_HOURS)
 
 
 def _record_failed_run(week_id: str, failure_reason: str, error: BaseException) -> None:
@@ -310,7 +399,7 @@ def _record_failed_run(week_id: str, failure_reason: str, error: BaseException) 
         )
 
 
-def _start_or_defer(deadline: float) -> str | None:
+def _start_or_defer(deadline: float, *, quiet: bool = False) -> str | None:
     """Return previous state, or None to signal 'defer — instance was running'.
 
     Retries capacity errors with exponential backoff until `deadline`
@@ -328,6 +417,10 @@ def _start_or_defer(deadline: float) -> str | None:
     a ~265 s budget to be selected at all). Clamping spends the whole
     budget and only gives up when there is not even room for one more
     call.
+
+    ``quiet`` suppresses this function's own two alerts (recovered on
+    retry, deferred). The late retry sends a single alert of its own and
+    treats a running instance as "busy, try again in three hours".
     """
     backoff = START_RETRY_INITIAL_BACKOFF
     attempt = 0
@@ -358,7 +451,7 @@ def _start_or_defer(deadline: float) -> str | None:
             time.sleep(sleep_for)
             backoff = min(backoff * 2, START_RETRY_MAX_BACKOFF)
 
-    if attempt > 1:
+    if attempt > 1 and not quiet:
         # Say so out loud. On 2026-08-10 the operator got a "capacity
         # unavailable, instance did not start" email and no follow-up,
         # and only found out from the run artifacts that the retry had
@@ -378,6 +471,8 @@ def _start_or_defer(deadline: float) -> str | None:
     cur = state_change["CurrentState"]["Name"]
     _log.info("ec2.start_instances: previous=%s current=%s", prev, cur)
 
+    if prev == "running" and quiet:
+        return None
     if prev == "running":
         # ASCII only in the subject. SNS documents Subject as printable
         # ASCII, and _alert swallows a rejected publish, so a subject with
@@ -389,10 +484,11 @@ def _start_or_defer(deadline: float) -> str | None:
             "previous_state": prev,
             "current_state": cur,
             "reason": (
-                "Specter or another workload is on the instance. Per the "
-                "no-backfill policy this week's local-baseline cell stays "
-                "empty; it will be disclosed on the methodology page under "
-                "#data-gaps if the gap persists."
+                "Specter or another workload is on the instance. Nothing "
+                "was dispatched. meridian-late-retry tries again every 3 "
+                "hours until the week's late window closes "
+                f"({_late_cutoff(_target_week_id()).isoformat()}); record a "
+                "data gap only if it is still missing after that."
             ),
         })
         return None
@@ -450,7 +546,7 @@ def _stop_if_ours(we_own_lifecycle: bool) -> None:
         _log.warning("stop_instances failed: %s", stop_err)
 
 
-def _send_wrapper(we_own_lifecycle: bool) -> str:
+def _send_wrapper(we_own_lifecycle: bool, week_id: str) -> str:
     """Fire-and-forget SendCommand. Returns the SSM command id for the log."""
     # Pass through the env vars the wrapper needs:
     #   WE_OWN_LIFECYCLE — gates the self-stop call at end of run
@@ -464,6 +560,9 @@ def _send_wrapper(we_own_lifecycle: bool) -> str:
     # control-plane mishap that could land shell metacharacters in a
     # Terraform-managed env var or path.
     flag = "1" if we_own_lifecycle else "0"
+    # WEEK is explicit, not left to the wrapper's clock: a late run must
+    # carry the label of the week it is completing, and the orchestrator
+    # is the one place that decided which week that is.
     # SSM RunCommand runs as root by default. We `sudo -u meridian env`
     # so the wrapper executes as the meridian system user — same UID
     # that owns /data/meridian/repo, the venv, and the log directory.
@@ -474,6 +573,7 @@ def _send_wrapper(we_own_lifecycle: bool) -> str:
         f"sudo -u meridian env "
         f"WE_OWN_LIFECYCLE={shlex.quote(flag)} "
         f"SNS_TOPIC_ARN={shlex.quote(SNS_TOPIC_ARN)} "
+        f"WEEK={shlex.quote(week_id)} "
         f"{shlex.quote(WRAPPER_SCRIPT_PATH)}"
     )
 
@@ -492,7 +592,7 @@ def _send_wrapper(we_own_lifecycle: bool) -> str:
         # no bearing on how long the wrapper may run once it has started.
         # See SSM_COMMAND_TIMEOUT_SECONDS above.
         TimeoutSeconds=SSM_COMMAND_TIMEOUT_SECONDS,
-        Comment="meridian weekly pipeline (fire-and-forget)",
+        Comment=DISPATCH_COMMENT,
     )
     cmd_id = send_resp["Command"]["CommandId"]
     _log.info("ssm SendCommand id=%s we_own_lifecycle=%s", cmd_id, flag)
@@ -535,7 +635,7 @@ def _run(event: dict[str, Any], context: Any) -> dict[str, Any]:
         return {"status": "ready_timeout"}
 
     try:
-        cmd_id = _send_wrapper(we_own_lifecycle=we_own_lifecycle)
+        cmd_id = _send_wrapper(we_own_lifecycle=we_own_lifecycle, week_id=_target_week_id())
     except ClientError as e:
         _record_failed_run(
             _target_week_id(), "SSM SendCommand failed, wrapper never started", e
@@ -595,12 +695,15 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 "AWS had no capacity for this instance type in its AZ on this "
                 "attempt. Lambda retries this invocation asynchronously twice "
                 "more, roughly 1 and then 2 minutes later. Do NOT record a "
-                "data gap on the strength of this message. If the retries also "
-                "fail, the on_failure destination publishes the terminal "
-                "alert, and only then does the no-backfill policy apply and "
-                "the week get disclosed under #data-gaps on the methodology "
-                "page. A run-log failure record for the target week has been "
-                "written to the S3 archive either way."
+                "data gap on the strength of this message, or of the "
+                "on_failure message that follows if those retries fail too: "
+                "after that, meridian-late-retry tries every 3 hours until "
+                "the week's late window closes "
+                f"({_late_cutoff(_target_week_id()).isoformat()}). A week is "
+                "lost only if it is still missing after that, when the "
+                "Friday publish run opens an issue. A run-log failure record "
+                "for the target week has been written to the S3 archive "
+                "either way."
             ),
         })
         raise
@@ -622,3 +725,158 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             ),
         })
         raise
+
+
+# ---------- late retries (meridian-late-retry) ----------------------
+
+
+def _manifest_exists(week_id: str) -> bool:
+    """Whether the week's manifest is in the S3 archive, i.e. a run for it
+    already finished.
+
+    ListObjectsV2 on the exact key rather than HeadObject: without
+    s3:ListBucket, S3 answers HeadObject on a missing key with 403, not
+    404, and "can't tell" must never read as "not there" (that would
+    re-dispatch a finished week). The IAM grant is ListBucket limited to
+    the manifests/ prefix (lambda.tf).
+    """
+    key = f"{ARCHIVE_BUCKET_PREFIX}manifests/{week_id}.json"
+    resp = s3.list_objects_v2(Bucket=ARCHIVE_BUCKET, Prefix=key, MaxKeys=1)
+    return any(o.get("Key") == key for o in resp.get("Contents") or [])
+
+
+def _dispatch_count(since: datetime) -> int:
+    """meridian dispatches to the instance since ``since``, by Comment."""
+    count, token = 0, None
+    while True:
+        kwargs: dict[str, Any] = {
+            "InstanceId": INSTANCE_ID,
+            "Filters": [{"key": "InvokedAfter", "value": since.isoformat()}],
+            "MaxResults": 50,
+        }
+        if token:
+            kwargs["NextToken"] = token
+        resp = ssm.list_command_invocations(**kwargs)
+        count += sum(
+            1 for inv in resp.get("CommandInvocations") or []
+            if DISPATCH_COMMENT in (inv.get("Comment") or "")
+        )
+        token = resp.get("NextToken")
+        if not token:
+            return count
+
+
+def _instance_state() -> str:
+    resp = ec2.describe_instances(InstanceIds=[INSTANCE_ID])
+    return resp["Reservations"][0]["Instances"][0]["State"]["Name"]
+
+
+def _late_retry(event: dict[str, Any], context: Any, now: datetime | None = None) -> dict[str, Any]:
+    now = now or datetime.now(timezone.utc)
+    week = _target_week_id(now)
+    slot = _scheduled_slot(week)
+    cutoff = slot + timedelta(hours=LATE_WINDOW_HOURS)
+    info: dict[str, Any] = {
+        "week_id": week, "slot": slot.isoformat(), "cutoff": cutoff.isoformat(),
+    }
+
+    # Every check below is a quiet return: the schedule fires 32 times a
+    # week, and on a healthy week every one of them has nothing to do.
+    if now < slot + timedelta(hours=LATE_RETRY_EARLIEST_HOURS) or now >= cutoff:
+        return {"status": "outside_window", **info}
+    if not ARCHIVE_BUCKET:
+        # Without the archive there is no way to tell a finished week from
+        # a missing one. Do nothing rather than guess.
+        _log.error("ARCHIVE_BUCKET unset; late retry cannot check for a manifest")
+        return {"status": "no_bucket", **info}
+    if _manifest_exists(week):
+        return {"status": "already_sampled", **info}
+    dispatched = _dispatch_count(slot - timedelta(hours=1))
+    if dispatched >= MAX_DISPATCHES_PER_WEEK:
+        _log.warning("%s: %d dispatches already, cap is %d", week, dispatched,
+                     MAX_DISPATCHES_PER_WEEK)
+        return {"status": "dispatch_cap", "dispatches": dispatched, **info}
+    state = _instance_state()
+    if state != "stopped":
+        # Running: specter, or a run of ours still going. Pending or
+        # stopping: someone else's transition. Either way, not ours to
+        # touch; the next retry looks again.
+        return {"status": "busy", "state": state, **info}
+
+    deadline = _deadline_from(context)
+    start_deadline = min(
+        deadline - INSTANCE_READY_TIMEOUT_SECONDS,
+        time.monotonic() + LATE_RETRY_START_BUDGET_SECONDS,
+    )
+    try:
+        prev_state = _start_or_defer(start_deadline, quiet=True)
+    except CapacityUnavailable as e:
+        _log.warning("%s: capacity still unavailable: %s", week, e)
+        return {"status": "capacity_unavailable", **info}
+    if prev_state is None:
+        return {"status": "busy", "state": "running", **info}
+    we_own_lifecycle = prev_state == "stopped"
+
+    # From here on the instance is ours and booting, so failures are real
+    # ones: record, alert, stop, return. Return rather than raise for the
+    # same reason as the scheduled path: a retry would cold-boot the box
+    # again for a fault that is not transient.
+    try:
+        _wait_for_ready(deadline)
+    except TimeoutError as e:
+        _record_failed_run(week, "late retry: instance never reached InstanceStatusOk", e)
+        _alert(f"late retry: instance failed to become ready ({week})", {
+            "instance_id": INSTANCE_ID, "error": str(e), **info,
+        })
+        _stop_if_ours(we_own_lifecycle)
+        return {"status": "ready_timeout", **info}
+    try:
+        cmd_id = _send_wrapper(we_own_lifecycle=we_own_lifecycle, week_id=week)
+    except ClientError as e:
+        _record_failed_run(week, "late retry: SSM SendCommand failed", e)
+        _alert(f"late retry: ssm send_command failed ({week})", {
+            "instance_id": INSTANCE_ID, "error": str(e), **info,
+        })
+        _stop_if_ours(we_own_lifecycle)
+        return {"status": "send_command_failed", **info}
+
+    hours_late = round((now - slot).total_seconds() / 3600.0, 1)
+    _alert(f"late run started for {week}, {hours_late:g}h after its slot", {
+        "instance_id": INSTANCE_ID,
+        "ssm_command_id": cmd_id,
+        "hours_after_slot": hours_late,
+        "dispatches_before_this": dispatched,
+        **info,
+        "reason": (
+            "The scheduled run did not produce this week's data. This run was "
+            "started automatically inside the week's late window. Its samples "
+            "keep their real capture times, and the week's pages will carry "
+            "the 'Captured late' mark. The publish workflow picks the week up "
+            "at its next scheduled run (18:00 UTC daily through Friday)."
+        ),
+    })
+    return {
+        "status": "dispatched", "instance_id": INSTANCE_ID,
+        "ssm_command_id": cmd_id, "we_own_lifecycle": we_own_lifecycle,
+        "hours_after_slot": hours_late, **info,
+    }
+
+
+def late_retry_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """Entry point for the meridian-late-retry function (lambda.tf)."""
+    _log.info("late retry start: event=%s", json.dumps(event)[:500])
+    try:
+        result = _late_retry(event, context)
+    except Exception as e:
+        # A bug or an AWS error outside the expected outcomes above. Say so
+        # and re-raise, so meridian-late-retry-errors (sns.tf) fires too.
+        # No async retry follows (maximum_retry_attempts = 0); the next
+        # scheduled retry is three hours away.
+        _alert("late retry failed", {
+            "instance_id": INSTANCE_ID,
+            "error_type": type(e).__name__,
+            "error": str(e),
+        })
+        raise
+    _log.info("late retry result: %s", json.dumps(result, default=str))
+    return result

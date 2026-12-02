@@ -9,8 +9,11 @@
 #      Defer with SNS alert if either signal trips.
 #   2. Fetch provider API keys from SSM Parameter Store at sample
 #      time (handled by `meridian.secrets.resolve_ssm_secrets`).
-#   3. Compute the previous ISO week (because at Mon 04:00 CDT we've
-#      just rolled into the new week) and run the pipeline against it.
+#   3. Run the pipeline for the week the orchestrator names (WEEK=, set
+#      on every dispatch), or, run by hand without one, the ISO week that
+#      ended before the most recent Monday slot. Refuse a week whose late
+#      window (methodology #late-runs) has closed, unless the operator
+#      says ALLOW_AFTER_CUTOFF=1.
 #   4. Publish a structured outcome to SNS regardless of success/failure,
 #      judged by scripts/check_run_health.py rather than by exit code
 #      alone (a run can exit 0 with unusable samples in it).
@@ -24,7 +27,7 @@
 #   0  clean run (or deferred without contention being a real problem)
 #   1  pipeline run failed
 #   2  pre-flight contention detected — deferred
-#   3  config or environment issue
+#   3  config or environment issue, or the week's late window has closed
 #
 # Past the pre-flight the pipeline's own exit code is passed through, so a
 # 2 from there means a fatal config/auth/storage error or a --max-cost
@@ -196,6 +199,43 @@ trap 'on_signal 143' TERM
 trap 'on_signal 130' INT
 trap 'on_signal 129' HUP
 
+# ----------------------- 0b. Target week and late window ----------------
+# WEEK comes from the orchestrator on every automated dispatch, scheduled
+# or late (lambda/orchestrator.py, _send_wrapper). The fallback is for a
+# run by hand. It is "7 days ago", not "yesterday": seven days back from
+# any moment of an ISO week lands in the previous week, so the same label
+# holds Monday to Sunday. "Yesterday" named the new week from Tuesday on.
+WEEK="${WEEK:-$(date -u --date='7 days ago' +'%G-W%V')}"
+
+# The late window: a week may be sampled, or completed, up to 72 hours
+# after its slot and never after (meridian/sampling/weeks.py). The late
+# retry Lambda already stays inside it; this guard is for runs by hand.
+# Stdlib only, so the system python3 can answer before uv sync. If no
+# interpreter is available the guard steps aside with a warning: a missing
+# python3 must not cost a week that is inside its window.
+CUTOFF="unknown"
+PY_FOR_WINDOW=$(command -v python3 || true)
+[ -z "$PY_FOR_WINDOW" ] && [ -x "$REPO_DIR/.venv/bin/python" ] && PY_FOR_WINDOW="$REPO_DIR/.venv/bin/python"
+if [ -n "$PY_FOR_WINDOW" ]; then
+  if ! WINDOW=$("$PY_FOR_WINDOW" -I "$REPO_DIR/meridian/sampling/weeks.py" window "$WEEK" 2>&1); then
+    publish "config error: bad WEEK" "WEEK=${WEEK} is not an ISO week label: ${WINDOW}"
+    exit 3
+  fi
+  PHASE=$(printf '%s\n' "$WINDOW" | sed -n 's/^phase=//p')
+  CUTOFF=$(printf '%s\n' "$WINDOW" | sed -n 's/^cutoff=//p')
+  log "target week ${WEEK}: late window ${PHASE}, cutoff ${CUTOFF}"
+  if [ "$PHASE" = "grace" ] || [ "$PHASE" = "closed" ]; then
+    if [ "${ALLOW_AFTER_CUTOFF:-0}" != "1" ]; then
+      publish "refused: ${WEEK} late window closed" \
+        "The late window for ${WEEK} closed at ${CUTOFF}. A sample taken now would carry this week's model behavior under ${WEEK}'s label, so nothing was run. If this is a deliberate, disclosed exception, re-run with ALLOW_AFTER_CUTOFF=1. WE_OWN_LIFECYCLE=$WE_OWN_LIFECYCLE (1 means this instance is being stopped again now)."
+      exit 3
+    fi
+    log "WARN: ${WEEK}'s late window closed at ${CUTOFF}; ALLOW_AFTER_CUTOFF=1 given, running anyway"
+  fi
+else
+  log "WARN: no python3 to check ${WEEK}'s late window; continuing"
+fi
+
 # ----------------------- 1. Pre-flight ---------------------------------
 log "pre-flight: checking GPU memory"
 GPU_USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
@@ -227,14 +267,14 @@ defer_and_exit() {
 
 if [ "$GPU_USED" -gt "$GPU_MEMORY_THRESHOLD_MB" ]; then
   defer_and_exit "deferred, GPU busy at start" \
-    "GPU memory in use: ${GPU_USED} MB. Specter or another workload is on the instance. Skipping this week per the no-backfill policy. WE_OWN_LIFECYCLE=$WE_OWN_LIFECYCLE (1 means this instance is being stopped again now)."
+    "GPU memory in use: ${GPU_USED} MB. Specter or another workload is on the instance. Nothing was sampled for ${WEEK}; meridian-late-retry tries again every 3 hours until its late window closes (${CUTOFF}). WE_OWN_LIFECYCLE=$WE_OWN_LIFECYCLE (1 means this instance is being stopped again now)."
 fi
 
 log "pre-flight: scanning for specter processes"
 if pgrep -af 'specter' >/dev/null 2>&1; then
   PROC_DETAIL=$(pgrep -af 'specter' | head -5)
   defer_and_exit "deferred, specter process detected" \
-    "pgrep matched:${NL}${PROC_DETAIL}${NL}Skipping this week per the no-backfill policy. WE_OWN_LIFECYCLE=$WE_OWN_LIFECYCLE (1 means this instance is being stopped again now)."
+    "pgrep matched:${NL}${PROC_DETAIL}${NL}Nothing was sampled for ${WEEK}; meridian-late-retry tries again every 3 hours until its late window closes (${CUTOFF}). WE_OWN_LIFECYCLE=$WE_OWN_LIFECYCLE (1 means this instance is being stopped again now)."
 fi
 log "pre-flight: clear"
 
@@ -298,7 +338,7 @@ timeout "$UV_SYNC_TIMEOUT" uv sync --frozen --group analysis-heavy --group chang
   || timeout "$UV_SYNC_TIMEOUT" uv sync --group analysis-heavy --group changepoint >/dev/null
 
 # ----------------------- 3. Run pipeline -------------------------------
-WEEK="${WEEK:-$(date -u --date='yesterday' +'%G-W%V')}"
+# WEEK was resolved, and checked against its late window, in step 0b.
 
 # Pre-sync any existing raw for the target week from S3. Raw data is
 # host-local (`data/raw/` is gitignored), but S3 is the cross-host

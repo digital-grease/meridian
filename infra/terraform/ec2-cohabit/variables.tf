@@ -140,6 +140,29 @@ variable "schedule_timezone" {
   default     = "America/Chicago"
 }
 
+variable "late_retry_cron" {
+  description = "Schedule for meridian-late-retry (late_retry.tf), in schedule_timezone. Firings outside a week's late window do nothing, so this only needs to cover Monday after the slot to Thursday before the cutoff."
+  type        = string
+  default     = "cron(30 0/3 ? * MON-THU *)"
+}
+
+variable "late_retry_start_budget_seconds" {
+  description = "StartInstances retry budget for one late retry. Short on purpose: the next retry is three hours away."
+  type        = number
+  default     = 120
+}
+
+variable "max_dispatches_per_week" {
+  description = "Cost guard: the late retry dispatches no more runs for a week once this many (the scheduled one included) have been dispatched without producing a manifest."
+  type        = number
+  default     = 3
+
+  validation {
+    condition     = var.max_dispatches_per_week >= 2 && var.max_dispatches_per_week <= 6
+    error_message = "max_dispatches_per_week must be between 2 (one late attempt) and 6."
+  }
+}
+
 # ------------------------------------------------------------------------
 # Lifecycle / orchestration
 # ------------------------------------------------------------------------

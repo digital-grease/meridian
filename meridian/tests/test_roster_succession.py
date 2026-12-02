@@ -7,8 +7,8 @@ gpt-6-astra succeeds gpt-5.5, each with exactly one overlap week:
   2026-W42  opus-4-8 + opus-5 + opus-5-5            (+ llama control)
   2026-W43+ gpt-6-astra on odd weeks, opus-5-5 on even weeks
 
-Weeks are run LABELS (scripts/run-weekly.sh labels Monday's run with
-the ISO week of the day before), which is what cadence and the
+Weeks are run LABELS (a run is labelled with the ISO week that ended
+before its scheduled Monday; meridian.sampling.weeks), which is what cadence and the
 first/last week bounds are evaluated against. The pins here cover every
 place that decides the roster: build_runners (orchestrator, run-log
 expected_runners / expected_samples, and through those the health

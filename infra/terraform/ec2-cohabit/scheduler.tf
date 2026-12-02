@@ -28,10 +28,10 @@ data "aws_iam_policy_document" "scheduler_invoke" {
   statement {
     effect  = "Allow"
     actions = ["lambda:InvokeFunction"]
-    # All four scheduled functions run under this one role: the Monday
+    # All five scheduled functions run under this one role: the Monday
     # orchestrator, the Tuesday dead man's switch (canary.tf), the
-    # hourly instance reaper (reaper.tf) and the Sunday provider probe
-    # (provider_probe.tf). The policy resource keeps its
+    # hourly instance reaper (reaper.tf), the Sunday provider probe
+    # (provider_probe.tf) and the three-hourly late retry (late_retry.tf). The policy resource keeps its
     # original "invoke-orchestrator" name so adding to it does not churn
     # an inline policy that predates it; the name is now narrower than
     # the grant.
@@ -45,6 +45,7 @@ data "aws_iam_policy_document" "scheduler_invoke" {
       aws_lambda_function.canary.arn,
       aws_lambda_function.reaper.arn,
       aws_lambda_function.provider_probe.arn,
+      aws_lambda_function.late_retry.arn,
     ]
   }
 }

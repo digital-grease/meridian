@@ -416,7 +416,7 @@ def test_failure_record_matches_the_run_log_entry_shape(orch):
 def test_failure_record_targets_the_week_the_run_would_have_sampled(orch):
     """The Monday run samples the week that just ended, so a failure on
     Monday 2026-08-17 has to be filed against 2026-W33, not W34. Same
-    rule as `date -u --date=yesterday` in scripts/run-weekly.sh."""
+    rule as meridian.sampling.weeks.sampling_week_for."""
     from datetime import datetime, timezone
 
     monday = datetime(2026, 8, 17, 9, 3, tzinfo=timezone.utc)
@@ -686,3 +686,187 @@ def test_readiness_wait_respects_a_short_invocation_deadline(orch):
 
     assert result["status"] == "ready_timeout"
     assert orch.time.monotonic() - started < orch.INSTANCE_READY_TIMEOUT_SECONDS
+
+
+# ---------- the late window (methodology #late-runs) -----------------
+#
+# 2026-W48: slot Monday 2026-11-30 10:00 UTC (04:00 CST), cutoff Thursday
+# 2026-12-03 10:00 UTC. The scheduled run for it failed on capacity, which
+# is what these tests replay.
+
+from datetime import datetime as _dt
+from datetime import timedelta as _td
+from datetime import timezone as _tz
+
+_W48_SLOT = _dt(2026, 11, 30, 10, 0, tzinfo=_tz.utc)
+
+
+def _late_ready(module, *, state: str = "stopped", manifest: bool = False,
+                dispatches: int = 0) -> None:
+    key = "meridian/manifests/2026-W48.json"
+    module.s3.list_objects_v2.return_value = (
+        {"KeyCount": 1, "Contents": [{"Key": key}]} if manifest else {"KeyCount": 0}
+    )
+    module.ssm.list_command_invocations.return_value = {
+        "CommandInvocations": [
+            {"Comment": "meridian weekly pipeline (fire-and-forget)"}
+        ] * dispatches + [{"Comment": "meridian reaper idleness probe"}],
+    }
+    module.ec2.describe_instances.return_value = {
+        "Reservations": [{"Instances": [{"State": {"Name": state}}]}]
+    }
+
+
+def test_window_constants_match_the_package(orch):
+    """The Lambda cannot import meridian.sampling.weeks, so it carries
+    copies. They must not drift: the site's late banner, the publish
+    workflow's lost verdict and this function's retries all have to
+    agree on when a week's window opens and closes."""
+    from meridian.sampling import weeks
+
+    mod = orch
+    assert mod.SLOT_TIMEZONE == weeks.SLOT_TIMEZONE
+    assert mod.SLOT_HOUR == weeks.SLOT_HOUR
+    assert mod.LATE_WINDOW_HOURS == weeks.LATE_WINDOW_HOURS
+    assert mod.LATE_THRESHOLD_HOURS == weeks.LATE_THRESHOLD_HOURS
+    for year, last in ((2026, 53), (2027, 52)):
+        for n in range(1, last + 1):
+            wk = f"{year}-W{n:02d}"
+            assert mod._scheduled_slot(wk) == weeks.scheduled_slot(wk), wk
+            assert mod._late_cutoff(wk) == weeks.late_cutoff(wk), wk
+    t = _dt(2026, 1, 1, tzinfo=_tz.utc)
+    while t.year < 2028:
+        assert mod._target_week_id(t) == weeks.sampling_week_for(t), t
+        t += _td(hours=13)
+
+
+def test_slot_fallback_without_tz_data_matches(orch, monkeypatch):
+    """The Lambda runtime may lack tz data; the DST fallback must give the
+    same slot for every Monday."""
+    import sys
+
+    from meridian.sampling import weeks
+
+    monkeypatch.setitem(sys.modules, "zoneinfo", None)  # import now fails
+    for year, last in ((2026, 53), (2027, 52), (2031, 52)):
+        for n in range(1, last + 1):
+            wk = f"{year}-W{n:02d}"
+            monkeypatch.delitem(sys.modules, "zoneinfo")
+            want = weeks.scheduled_slot(wk)
+            monkeypatch.setitem(sys.modules, "zoneinfo", None)
+            assert orch._scheduled_slot(wk) == want, wk
+
+
+def test_scheduled_dispatch_names_its_week(orch, monkeypatch):
+    """The wrapper used to derive the week from its own clock with
+    "yesterday". The orchestrator now passes it explicitly, so a late run
+    cannot label itself with the new week."""
+    orch.lambda_handler({"source": "scheduler"}, _Context())
+    cmd = orch.ssm.send_command.call_args.kwargs["Parameters"]["commands"][0]
+    assert f"WEEK={orch._target_week_id()} " in cmd
+
+
+@pytest.mark.parametrize("now", [
+    _W48_SLOT - _td(hours=6),            # before the slot: next week's turf
+    _W48_SLOT + _td(minutes=30),         # racing the scheduled run's retries
+    _W48_SLOT + _td(hours=72),           # the cutoff itself
+    _W48_SLOT + _td(hours=80),           # Thursday afternoon
+])
+def test_late_retry_outside_the_window_does_nothing(orch, now):
+    _late_ready(orch)
+    result = orch._late_retry({"source": "late-retry"}, _Context(), now=now)
+    assert result["status"] == "outside_window"
+    orch.ec2.start_instances.assert_not_called()
+    orch.sns.publish.assert_not_called()
+
+
+def test_late_retry_leaves_a_finished_week_alone(orch):
+    _late_ready(orch, manifest=True)
+    result = orch._late_retry({}, _Context(), now=_W48_SLOT + _td(hours=20))
+    assert result["status"] == "already_sampled"
+    orch.ec2.start_instances.assert_not_called()
+    kwargs = orch.s3.list_objects_v2.call_args.kwargs
+    assert kwargs["Prefix"] == "meridian/manifests/2026-W48.json"
+
+
+def test_late_retry_respects_the_dispatch_cap(orch):
+    _late_ready(orch, dispatches=orch.MAX_DISPATCHES_PER_WEEK)
+    result = orch._late_retry({}, _Context(), now=_W48_SLOT + _td(hours=20))
+    assert result["status"] == "dispatch_cap"
+    orch.ec2.start_instances.assert_not_called()
+    # Counted from an hour before the slot, so the scheduled run counts.
+    flt = orch.ssm.list_command_invocations.call_args.kwargs["Filters"][0]
+    assert flt == {"key": "InvokedAfter", "value": (_W48_SLOT - _td(hours=1)).isoformat()}
+
+
+@pytest.mark.parametrize("state", ["running", "pending", "stopping"])
+def test_late_retry_never_touches_a_busy_instance(orch, state):
+    _late_ready(orch, state=state)
+    result = orch._late_retry({}, _Context(), now=_W48_SLOT + _td(hours=20))
+    assert result == {**result, "status": "busy", "state": state}
+    orch.ec2.start_instances.assert_not_called()
+    orch.sns.publish.assert_not_called()
+
+
+def test_late_retry_capacity_failure_is_quiet(orch):
+    """An ongoing capacity outage is the normal reason this runs. Eight
+    retries a day must not mean eight emails a day, an Errors alarm, or
+    an async retry."""
+    _late_ready(orch)
+    orch.ec2.start_instances.side_effect = _client_error("InsufficientInstanceCapacity")
+    result = orch._late_retry({}, _Context(), now=_W48_SLOT + _td(hours=20))
+    assert result["status"] == "capacity_unavailable"
+    orch.sns.publish.assert_not_called()
+    orch.ssm.send_command.assert_not_called()
+    orch.s3.put_object.assert_not_called()
+
+
+def test_late_retry_dispatches_the_missing_week_and_says_so(orch):
+    _late_ready(orch, dispatches=1)  # the failed scheduled run
+    result = orch._late_retry({}, _Context(), now=_W48_SLOT + _td(hours=20, minutes=30))
+    assert result["status"] == "dispatched"
+    assert result["week_id"] == "2026-W48"
+    cmd = orch.ssm.send_command.call_args.kwargs["Parameters"]["commands"][0]
+    assert "WEEK=2026-W48 " in cmd and "WE_OWN_LIFECYCLE=1" in cmd
+    # The reaper must still recognise the boot as meridian's.
+    assert orch.ssm.send_command.call_args.kwargs["Comment"] == orch.DISPATCH_COMMENT
+    subjects = _alert_subjects(orch)
+    assert subjects == ["[meridian] late run started for 2026-W48, 20.5h after its slot"]
+    assert all(s.isascii() and s.isprintable() for s in subjects)
+
+
+def test_late_retry_ready_timeout_records_alerts_and_stops(orch):
+    _late_ready(orch)
+    orch.ec2.describe_instance_status.return_value = {"InstanceStatuses": []}
+    result = orch._late_retry({}, _Context(), now=_W48_SLOT + _td(hours=20))
+    assert result["status"] == "ready_timeout"
+    orch.ec2.stop_instances.assert_called_once()
+    assert _failure_record(orch)["week_id"] == "2026-W48"
+    assert any("failed to become ready" in s for s in _alert_subjects(orch))
+
+
+def test_late_retry_unexpected_error_alerts_and_raises(orch, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(orch, "_late_retry", boom)
+    with pytest.raises(RuntimeError):
+        orch.late_retry_handler({"source": "late-retry"}, _Context())
+    assert _alert_subjects(orch) == ["[meridian] late retry failed"]
+
+
+def test_late_retry_without_a_bucket_does_not_guess(load_orchestrator):
+    module = load_orchestrator(ARCHIVE_BUCKET="")
+    _late_ready(module)
+    result = module._late_retry({}, _Context(), now=_W48_SLOT + _td(hours=20))
+    assert result["status"] == "no_bucket"
+    module.ec2.start_instances.assert_not_called()
+
+
+def test_capacity_alert_points_at_the_late_window(orch):
+    orch.ec2.start_instances.side_effect = _client_error("InsufficientInstanceCapacity")
+    with pytest.raises(orch.CapacityUnavailable):
+        orch.lambda_handler({"source": "scheduler"}, _Context())
+    body = json.loads(orch.sns.publish.call_args_list[0].kwargs["Message"])
+    assert "meridian-late-retry" in body["reason"]
+    assert "no-backfill" not in body["reason"]

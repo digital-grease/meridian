@@ -91,6 +91,24 @@ data "aws_iam_policy_document" "lambda_inline" {
     actions   = ["s3:PutObject"]
     resources = ["${local.bucket_arn}/${var.archive_bucket_prefix}run_log/failures/*"]
   }
+
+  # meridian-late-retry (late_retry.tf, same role) must know whether a
+  # week already has its manifest before it starts a run for it. A list
+  # on the exact key, limited to the manifests/ prefix: it can see that a
+  # manifest exists and read nothing in it. ListObjects rather than
+  # HeadObject because, without ListBucket, S3 answers HeadObject on a
+  # missing key with 403, and "cannot tell" must never read as "missing".
+  statement {
+    sid       = "ManifestExistsCheck"
+    effect    = "Allow"
+    actions   = ["s3:ListBucket"]
+    resources = [local.bucket_arn]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["${var.archive_bucket_prefix}manifests/*"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "lambda_inline" {
@@ -169,9 +187,9 @@ resource "aws_cloudwatch_log_group" "lambda" {
 # The old value here was 0, so a failed weekly run got one attempt, ever.
 # Two retries buys a few minutes against a transient blip. It explicitly
 # does NOT ride out a multi-hour capacity outage — nothing at this layer
-# can, since Lambda's async backoff is roughly 1 min then 2 min. For that
-# the SNS alert plus the manual re-fire in scripts/ec2-runbook.md is the
-# recovery path, and the honest answer is that the week may be lost.
+# can, since Lambda's async backoff is roughly 1 min then 2 min. That is
+# what meridian-late-retry (late_retry.tf) is for: it keeps trying every
+# three hours for the rest of the week's 72-hour late window.
 #
 # The on_failure destination covers the one gap the handler's own
 # alerting cannot: a failure BEFORE the handler body runs (import error,

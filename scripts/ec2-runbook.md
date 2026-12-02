@@ -257,17 +257,21 @@ SSM Session). If a run fails:
 2. `tail -200 /data/meridian/logs/run-weekly.log` for the full output.
 3. `tail -1 /data/meridian/repo/data/run_log.jsonl` for the structured
    failure entry.
-4. Decide whether to re-run by hand (manual `run-weekly.sh` invocation
-   with `WE_OWN_LIFECYCLE=0`) or accept the gap and record it in
-   `data/gaps.jsonl` (per the no-backfill policy), which the site
-   renders under `/methodology/#data-gaps` and `/data/coverage/`.
+4. Inside the week's late window (72 hours after the slot, see
+   [Late window](#late-window)), fix the cause and complete the week
+   with a run by hand (`run-weekly.sh` with `WE_OWN_LIFECYCLE=0`).
+   After the window closes, record the gap in `data/gaps.jsonl`, which
+   the site renders under `/methodology/#data-gaps` and
+   `/data/coverage/`.
 
    A re-run samples only the missing pairs. It keeps samples the failed
    run stored locally but never uploaded: the pre-run S3 sync goes
    through `meridian.storage.raw_merge`, which never replaces a local
-   file with a shorter S3 copy. Set `WEEK=<label>` on any re-run that is
-   not on the Monday itself, because the default label is the ISO week of
-   yesterday and moves on at midnight UTC.
+   file with a shorter S3 copy. Always set `WEEK=<label>` on a re-run.
+   The default is the week that ended before the most recent Monday
+   slot, the same label all week, but saying it costs nothing. The
+   wrapper refuses a week whose late window has closed (exit 3, SNS
+   `refused: <week> late window closed`) unless `ALLOW_AFTER_CUTOFF=1`.
 
 ### The run stopped on its cost ceiling
 
@@ -292,51 +296,59 @@ of a manual re-run. Per-week estimates and the ceiling rule are in
 
 ## Recovery: instance won't start (capacity)
 
-Alert subject: `[meridian] capacity unavailable — instance did not start`.
+Alert subject: `[meridian] capacity unavailable on this attempt, retry pending`,
+and, if the orchestrator's two async retries fail too, the Lambda
+on_failure message.
 
 `StartInstances` failed with `InsufficientInstanceCapacity`: AWS has no
 free capacity for this instance type in its AZ right now. Nothing is
 broken on our side, and there is nothing to fix in the pipeline.
 
-This is not relocatable. We cohabit specter's instance and a stopped
-instance is pinned to its subnet, so another AZ or instance type would
-mean a different box than the one the design shares. Waiting is the
-only lever.
+**Nothing to do by default.** `meridian-late-retry` tries again every
+three hours until the week's late window closes, 72 hours after the
+slot (see [Late window](#late-window)). The first late run that gets
+capacity sends `[meridian] late run started for <week>, <n>h after its
+slot`, and the publish workflow commits the week at its next 18:00 UTC
+run. Do not record a data gap before the window closes.
 
-1. Confirm the cause:
-   `aws logs tail /aws/lambda/meridian-orchestrator --since 1h --region us-east-2`
-2. Check whether capacity has returned by retrying the fire. Use the
-   same flags as the smoke test above — `--cli-read-timeout 600` is
-   required for the reason documented there, and omitting it makes the
-   CLI time out and re-invoke, firing the function twice:
+To check on it:
 
-   ```bash
-   aws lambda invoke \
-       --function-name meridian-orchestrator \
-       --cli-read-timeout 600 --cli-connect-timeout 10 \
-       --region us-east-2 \
-       /tmp/meridian-orch.json
-   cat /tmp/meridian-orch.json
-   ```
+```bash
+aws logs tail /aws/lambda/meridian-late-retry --since 24h --region us-east-2
+```
 
-   `{"status": "dispatched", ...}` means capacity came back and the run
-   is under way. A `CapacityUnavailable` error means keep waiting. Pass
-   no `--payload`: the handler logs the event but reads nothing from it,
-   and on AWS CLI v2 a raw JSON payload needs
-   `--cli-binary-format raw-in-base64-out` or the call fails outright.
-3. Watch the clock. The publish workflow reads S3 at 18:00 UTC and the
-   run takes about 3.5 hours (qwen3.6:27b on the pinned engine is the long
-   pole), so a start after roughly 14:30 UTC will not publish the same day. It is still worth running: re-trigger the
-   publish afterwards with `gh workflow run weekly-pipeline.yml -f week=<ISO week>`.
-4. If capacity does not return the same morning, the week is lost.
-   Append a line for it to `data/gaps.jsonl` (`week_id`, `scope`,
-   `kind: "lost"`, `runners` for the roster that was due, `reason`,
-   `evidence`, `recorded_at`; format in `scripts/check_run_health.py`
-   and `site/src/data_coverage.py`). The site build renders it under
-   `/methodology/#data-gaps` and `/data/coverage/`; do not hand-edit
-   either page. Close the auto-filed issue pointing at that entry. Do not sample it later:
-   a sample taken Thursday is not a Monday sample, and backdating one
-   would corrupt exactly the signal this project measures.
+Each firing logs one `late retry result:` line. `capacity_unavailable`
+means keep waiting; `dispatched` means a run is under way.
+
+To try sooner than the next scheduled firing, invoke the late retry by
+hand. It applies every check the schedule does (window open, no
+manifest yet, dispatch cap, instance stopped), so this is always safe:
+
+```bash
+aws lambda invoke \
+    --function-name meridian-late-retry \
+    --cli-read-timeout 600 --cli-connect-timeout 10 \
+    --region us-east-2 \
+    /tmp/meridian-late.json
+cat /tmp/meridian-late.json
+```
+
+`--cli-read-timeout 600` matters for the same reason as the smoke test
+above: without it the CLI times out and re-invokes. Do NOT re-invoke
+`meridian-orchestrator` instead after Monday: it has no window or
+manifest checks and is meant for the scheduled slot.
+
+If the window closes without capacity, the week is lost. The Friday
+publish run fails on the missing manifest and opens a "publish failed"
+issue. Append a line for the week to `data/gaps.jsonl` (`week_id`,
+`scope`, `kind: "lost"`, `runners` for the roster that was due,
+`reason`, `evidence`, `recorded_at`; format in
+`scripts/check_run_health.py` and `site/src/data_coverage.py`). The site
+build renders it under `/methodology/#data-gaps` and `/data/coverage/`;
+do not hand-edit either page. Close the issue pointing at that entry.
+Do not sample the week after the window: the window is the rule's whole
+bound, and a run a week later would carry that week's model behavior
+under the earlier label.
 
 Capacity outages that recur week over week are worth escalating: two
 consecutive losses (2026-W30, 2026-W31) is already a meaningful hole in
@@ -787,10 +799,13 @@ and run it by hand.
 
 ## When a run finishes after 18:00 UTC
 
-The publish workflow reads S3 on a fixed schedule and does not come back
-later. A run that finishes after it has already gone red leaves a
-complete, healthy manifest sitting in S3 that nothing will ever commit,
-and the dashboard silently keeps serving the previous week.
+The publish workflow reads S3 at 18:00 UTC Monday to Friday. Until
+2026-12 it ran on Mondays only and never came back, so a run that
+finished after it left a complete, healthy manifest in S3 that nothing
+committed. Since the late-run rule, a week that is not in S3 yet is
+reported as pending (one "Not yet sampled" issue, one SNS message) and
+the next day's run picks it up. The section below still applies to a
+manifest that lands after Friday's run, or to a dispatch you want now.
 
 This is not hypothetical and it is easy to miss: 2026-W33 sampled
 successfully at 16:31 UTC after capacity retries pushed the start to
@@ -815,3 +830,52 @@ The `health` job may still go red on a data-quality finding. That is by
 design and does not block the site: the site build gates on the
 `publish` job's `artifacts_committed` output, not on the workflow's
 conclusion.
+
+## Late window
+
+The rule (methodology `#late-runs`, `meridian/sampling/weeks.py`): a
+week whose scheduled run fails for an operational reason may still be
+sampled, or completed, up to **72 hours** after its slot (Monday 04:00
+America/Chicago, so the cutoff is Thursday 04:00 local, 10:00 UTC in
+winter and 09:00 UTC in summer). After that the week is closed.
+
+What happens on its own:
+
+| When | What | Where |
+| --- | --- | --- |
+| Mon 04:00 local | Scheduled run, 3 attempts in ~15 min | `meridian-orchestrator` |
+| Every 3 h, Mon 06:30 to Thu 03:30 local | Late retry: starts a run only if the week has no manifest in S3, the instance is stopped, and fewer than 3 runs were dispatched for the week | `meridian-late-retry` (`late_retry.tf`) |
+| Mon to Fri 18:00 UTC | Publish. Missing manifest inside the window or 12 h after it: "pending", one issue and one SNS. Missing after that: fail, "publish failed" issue | `weekly-pipeline.yml` |
+| Every site build | Any sample from a run that began > 1 h after the slot puts a "Captured late" banner on the week's pages and README | `site/src/data_coverage.py` |
+
+What needs a person:
+
+- **An empty provider balance or a broken credential.** The late retry
+  only restarts runs that produced no manifest. A run that sampled some
+  models and lost others to billing (2026-W36, W45) published a
+  manifest, so nothing retries it. Top up or fix the credential, then
+  complete the week by hand before the cutoff:
+
+  ```bash
+  # SSM session or send-command on the instance, after starting it:
+  sudo -u meridian env WEEK=<label> WE_OWN_LIFECYCLE=1 SNS_TOPIC_ARN=<topic> \
+      /data/meridian/repo/scripts/run-weekly.sh
+  ```
+
+  Then publish it: `gh workflow run weekly-pipeline.yml --ref main -f
+  week=<label>`. The scheduled publish runs skip a week already on main,
+  so a top-up always needs this dispatch.
+- **The dispatch cap.** Three dispatches for a week without a manifest
+  means the run keeps dying for a reason a retry will not fix. The late
+  retry logs `dispatch_cap` and stops. Read
+  `/data/meridian/logs/run-weekly.log`, fix the cause, and run by hand
+  inside the window.
+
+Disclosure is automatic. The "Captured late" banner is computed from the
+run log on every build, so a late run needs no ledger entry. A `note`
+line in `data/gaps.jsonl` is still welcome when the reason is worth
+stating (2026-W45's is the model).
+
+Never start a late run because of what a week's results look like. The
+rule's defence against cherry-picking is that only an operational
+failure, recorded before any data exists, ever triggers one.

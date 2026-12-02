@@ -649,7 +649,8 @@ def test_missing_required_env_fails_at_import(monkeypatch):
     ],
 )
 def test_next_run_week_matches_run_weekly_labelling(probe, now, week):
-    """run-weekly.sh labels Monday's run `date -u --date=yesterday +%G-W%V`."""
+    """Monday's run is labelled with the ISO week that just ended
+    (meridian.sampling.weeks.sampling_week_for)."""
     assert probe._next_run_week(now)[0] == week
 
 

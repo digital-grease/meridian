@@ -42,7 +42,16 @@ on:
     # GitHub often starts this hours late (4h on 2026-10-26, 6h13m on
     # 2026-11-02), which can push it past midnight UTC into Tuesday; the
     # "Resolve target week" step below is written to survive that.
-    - cron: "0 18 * * 1"
+    #
+    # Monday to Friday, not Monday only, for the late-run rule
+    # (methodology #late-runs, meridian/sampling/weeks.py): a run that
+    # fails may still run up to 72 hours after its slot, and is retried
+    # automatically by the meridian-late-retry Lambda. Tuesday to Thursday
+    # pick up a late run's artifacts; Friday is the first run after the
+    # window and its grace period close, and is the one that calls a
+    # still-missing week lost. A scheduled run for a week that is already
+    # on main does nothing (see "Resolve target week").
+    - cron: "0 18 * * 1-5"
   workflow_dispatch:
     inputs:
       week:
@@ -82,6 +91,11 @@ jobs:
       # This is the signal the site build follows, not the workflow's
       # overall conclusion.
       artifacts_committed: ${{ steps.commit.outputs.artifacts_committed }}
+      # True when the week's manifest is not in S3 yet but its late window
+      # (or the grace period after it) is still open: not a failure, the
+      # week may still be sampled. Drives the `pending` job.
+      pending: ${{ steps.probe.outputs.pending }}
+      cutoff: ${{ steps.week.outputs.cutoff }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -95,28 +109,100 @@ jobs:
           if [ -n "${{ inputs.week }}" ]; then
             echo "week=${{ inputs.week }}" >> "$GITHUB_OUTPUT"
           else
-            # Default to the ISO week before the one this job runs in.
-            # The EC2 wrapper labels Monday's run with
-            # `date -u --date='yesterday' +'%G-W%V'`, i.e. Sunday, the
-            # week that just ended. Do NOT copy that rule here: GitHub
-            # starts scheduled jobs late, and on 2026-11-02 the 18:00 UTC
-            # cron began at 00:13 UTC Tuesday, where "yesterday" is Monday
-            # of the NEW week. It asked S3 for 2026-W45 instead of
-            # 2026-W44 and failed on the 404 (issue #47). Seven days back
-            # from any day of an ISO week lands in the previous ISO week,
-            # so this equals the wrapper's label on Monday and stays right
-            # however late in the week the job starts.
+            # Default to the ISO week before the one this job runs in:
+            # seven days back from any day of an ISO week lands in the
+            # previous ISO week. The orchestrator, the late retry and the
+            # EC2 wrapper use the same rule (meridian/sampling/weeks.py,
+            # sampling_week_for), so every day of the late window names
+            # the same week. "Yesterday", the wrapper's old rule, broke
+            # here first: on 2026-11-02 the 18:00 UTC cron began at 00:13
+            # UTC Tuesday, where "yesterday" is Monday of the NEW week. It
+            # asked S3 for 2026-W45 instead of 2026-W44 and failed on the
+            # 404 (issue #47).
             echo "week=$(date -u --date='7 days ago' +'%G-W%V')" >> "$GITHUB_OUTPUT"
+          fi
+          WEEK=$(sed -n 's/^week=//p' "$GITHUB_OUTPUT" | tail -1)
+          # slot, cutoff, verdict_at and phase (before/open/grace/closed)
+          # for the week's late window. Stdlib only, so no install step.
+          python3 -I meridian/sampling/weeks.py window "$WEEK" \
+            | grep -v '^week=' >> "$GITHUB_OUTPUT"
+          # The Tuesday-to-Friday schedules exist only to pick up a late
+          # run. A week already committed is done; re-publishing it after
+          # a manual top-up is a workflow_dispatch, as before.
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -f "data/manifests/${WEEK}.json" ]; then
+            echo "${WEEK} is already on main; nothing to publish."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          # Likewise a week the operator has already recorded as lost in
+          # the gap ledger (scope "all", kind "lost" or no kind): the
+          # decision is made, so a scheduled run must not reopen it with a
+          # pending notice or comment on its closed issue.
+          elif [ "${{ github.event_name }}" = "schedule" ] && python3 -I -c '
+          import json, sys
+          for line in open("data/gaps.jsonl", encoding="utf-8"):
+              try:
+                  r = json.loads(line)
+              except ValueError:
+                  continue
+              if (r.get("week_id") == sys.argv[1] and r.get("scope", "all") == "all"
+                      and r.get("kind", "lost") == "lost"):
+                  sys.exit(0)
+          sys.exit(1)
+          ' "$WEEK"; then
+            echo "${WEEK} is recorded as lost in data/gaps.jsonl; nothing to publish."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Configure AWS credentials (OIDC)
+        if: steps.week.outputs.skip != 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
           aws-region: us-east-2
 
+      # Missing manifest, two meanings. Inside the late window (or the
+      # grace period after it, for a run dispatched just before the
+      # cutoff) the week may still be sampled: report it as pending and
+      # succeed, and the `pending` job opens one notice. After that the
+      # week is lost: fail, and the `alert` job pages. Any error other
+      # than a 404 fails either way, so a broken credential is never
+      # mistaken for "not sampled yet".
+      - name: Check S3 for the week's manifest
+        id: probe
+        if: steps.week.outputs.skip != 'true'
+        env:
+          BUCKET: ${{ vars.S3_BUCKET }}
+          PREFIX: ${{ vars.S3_PREFIX }}
+          WEEK: ${{ steps.week.outputs.week }}
+          PHASE: ${{ steps.week.outputs.phase }}
+          CUTOFF: ${{ steps.week.outputs.cutoff }}
+        run: |
+          set -uo pipefail
+          PREFIX="${PREFIX:-meridian/}"
+          if out=$(aws s3api head-object --bucket "$BUCKET" \
+                --key "${PREFIX}manifests/${WEEK}.json" 2>&1); then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! printf '%s' "$out" | grep -q -E '\(404\)|Not Found'; then
+            echo "$out"
+            echo "::error::Could not check S3 for ${WEEK}'s manifest (not a 404)."
+            exit 1
+          fi
+          case "$PHASE" in
+            before|open|grace)
+              echo "pending=true" >> "$GITHUB_OUTPUT"
+              msg="${WEEK} is not in S3 yet. Its late window is ${PHASE} (cutoff ${CUTOFF}); the late-retry Lambda keeps trying, and a later scheduled run of this workflow publishes it when it lands."
+              echo "::notice::${msg}"
+              echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              exit 0 ;;
+            *)
+              echo "::error::${WEEK} has no manifest in S3 and its late window closed at ${CUTOFF}. The week is lost: record it in data/gaps.jsonl."
+              exit 1 ;;
+          esac
+
       - name: Sync artifacts from S3
         id: sync
+        if: steps.probe.outputs.present == 'true'
         env:
           BUCKET: ${{ vars.S3_BUCKET }}
           PREFIX: ${{ vars.S3_PREFIX }}
@@ -150,7 +236,7 @@ jobs:
 
       - name: Commit fresh artifacts
         id: commit
-        if: success()
+        if: success() && steps.probe.outputs.present == 'true'
         env:
           WEEK: ${{ steps.week.outputs.week }}
         run: |
@@ -176,6 +262,37 @@ jobs:
           # the week is just as publishable as a fresh commit and the site
           # build should still be allowed to proceed.
           echo "artifacts_committed=true" >> "$GITHUB_OUTPUT"
+
+      # A week that went pending (see the probe step) and has now landed:
+      # close the notice the `pending` job opened, so the open issues stay
+      # a list of things still wrong. Best effort; a failure here must not
+      # turn a successful publish red.
+      - name: Close the week's pending notice
+        if: steps.commit.outputs.artifacts_committed == 'true'
+        continue-on-error: true
+        uses: actions/github-script@v9
+        env:
+          WEEK: ${{ steps.week.outputs.week }}
+        with:
+          script: |
+            const marker = `<!-- meridian-fingerprint: ${process.env.WEEK}/publish/PENDING -->`;
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: "open", labels: "pipeline", per_page: 100,
+            });
+            for (const issue of open) {
+              if (issue.pull_request || !(issue.body || "").includes(marker)) continue;
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: issue.number,
+                body: `Published: ${process.env.WEEK} landed inside its late window and is now on main. Its pages carry the "Captured late" mark where a run began late.`,
+              });
+              await github.rest.issues.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: issue.number, state: "closed", state_reason: "completed",
+              });
+              core.info(`closed pending notice #${issue.number}`);
+            }
 
   # Data-quality verdict on a week whose artifacts are already on main.
   #
@@ -237,6 +354,105 @@ jobs:
             exit 0
           fi
           exit "$rc"
+
+  # The week's manifest is not in S3 yet, but its late window is still
+  # open: the late-retry Lambda keeps trying every three hours and a
+  # later scheduled run of this workflow publishes the week when it
+  # lands. Not a failure, so it is not the `alert` job. It is still the
+  # independent check the orchestrator's own alerts are not: 2026-W30 and
+  # W31 were lost by an orchestrator that failed before alerting.
+  #
+  # One notice per week, not one per day: the first pending run opens an
+  # issue and sends one SNS message; later pending runs for the same week
+  # find the issue and stay quiet. The publish job closes the notice when
+  # the week lands, and the alert job closes it when the window shuts
+  # without data.
+  pending:
+    needs: publish
+    if: needs.publish.outputs.pending == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Open the week's pending notice
+        id: notice
+        uses: actions/github-script@v9
+        env:
+          WEEK: ${{ needs.publish.outputs.week }}
+          CUTOFF: ${{ needs.publish.outputs.cutoff }}
+        with:
+          script: |
+            const week = process.env.WEEK;
+            const marker = `<!-- meridian-fingerprint: ${week}/publish/PENDING -->`;
+            const run_url = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: "open", labels: "pipeline", per_page: 100,
+            });
+            const existing = open.find(
+              (i) => !i.pull_request && (i.body || "").includes(marker),
+            );
+            if (existing) {
+              core.info(`pending notice already open: #${existing.number}`);
+              core.setOutput("new", "false");
+              return;
+            }
+            const body = [
+              `${week} has no data in S3 yet. The scheduled run did not produce it.`,
+              ``,
+              `Its late window is open until ${process.env.CUTOFF} (72 hours after the`,
+              `scheduled run). The meridian-late-retry Lambda tries to start a run every`,
+              `three hours until then, and a later scheduled run of this workflow`,
+              `publishes the week when it lands and closes this issue. Do not record a`,
+              `data gap yet.`,
+              ``,
+              `If the cause needs a person (an empty provider balance, a broken`,
+              `credential), fix it before the cutoff: the next retry picks it up. See`,
+              `scripts/ec2-runbook.md, "Late window".`,
+              ``,
+              `If the window closes without data, the Friday run of this workflow fails`,
+              `and opens a "publish failed" issue, which is when the week is recorded as`,
+              `lost.`,
+              ``,
+              `Orchestrator and retry logs:`,
+              ``,
+              `    aws logs tail /aws/lambda/meridian-orchestrator --since 24h --region us-east-2`,
+              `    aws logs tail /aws/lambda/meridian-late-retry --since 24h --region us-east-2`,
+              ``,
+              `Run: ${run_url}`,
+            ].join("\n");
+            const created = await github.rest.issues.create({
+              owner: context.repo.owner, repo: context.repo.repo,
+              title: `Not yet sampled: ${week} (late window open until ${process.env.CUTOFF})`,
+              body: `${body}\n\n${marker}`,
+              labels: ["pipeline", "automated"],
+              assignees: [context.repo.owner],
+            });
+            core.info(`opened pending notice #${created.data.number}`);
+            core.setOutput("new", "true");
+
+      - name: Configure AWS credentials (OIDC)
+        if: steps.notice.outputs.new == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: us-east-2
+
+      - name: Tell the operator once
+        if: steps.notice.outputs.new == 'true'
+        env:
+          TOPIC_ARN: ${{ vars.ALERT_TOPIC_ARN }}
+          WEEK: ${{ needs.publish.outputs.week }}
+          CUTOFF: ${{ needs.publish.outputs.cutoff }}
+        run: |
+          set -uo pipefail
+          if [ -z "${TOPIC_ARN:-}" ]; then
+            echo "::warning::ALERT_TOPIC_ARN repo variable is unset; skipping SNS."
+            exit 0
+          fi
+          aws sns publish --region us-east-2 --topic-arn "$TOPIC_ARN" \
+            --subject "[meridian] ${WEEK} not sampled yet, late window open" \
+            --message "${WEEK} has no data in S3 yet. Its late window is open until ${CUTOFF}; the late-retry Lambda keeps trying every 3 hours. Do not record a gap yet. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            || echo "::warning::SNS publish failed; the GitHub issue is still the record."
 
   # One place where a human gets told, whichever half broke.
   #
@@ -319,10 +535,12 @@ jobs:
             MESSAGE="The weekly publish job failed for ${WEEK}, so nothing was committed.
 
           Sampling runs on the EC2 cohabit instance; this job only pulls from S3
-          and commits. A 404 on the manifest means the run never produced one --
-          check the orchestrator Lambda logs:
+          and commits. If the failed step is \"Check S3 for the week's manifest\",
+          the week's 72-hour late window has closed without data: the week is
+          lost, so record it in data/gaps.jsonl. Otherwise check the logs:
 
-            aws logs tail /aws/lambda/meridian-orchestrator --since 12h --region us-east-2
+            aws logs tail /aws/lambda/meridian-orchestrator --since 24h --region us-east-2
+            aws logs tail /aws/lambda/meridian-late-retry --since 72h --region us-east-2
 
           Recovery procedure: scripts/ec2-runbook.md
           Run: ${RUN_URL}"
@@ -338,14 +556,14 @@ jobs:
               CONTEXT="An on-cadence provider lost most or all of its samples for ${WEEK}.
           Those cells are not measured this week and the dashboard is publishing
           the gap. Fix the cause before the provider's next scheduled run, record
-          the loss in data/gaps.jsonl, and decide per the no-backfill policy
-          whether a recovery run is allowed."
+          the loss in data/gaps.jsonl. A recovery run is allowed only inside the
+          week's 72-hour late window (methodology #late-runs)."
             else
               CONTEXT="The manifest, snapshot and run_log for ${WEEK} are committed to main
           (append-only retention), and the site deploy is NOT blocked by this, so
           the dashboard is already serving the week. What needs a decision is the
-          data: inspect the run_log entry, fix the cause, and decide per the
-          no-backfill policy whether to re-run or document the gap."
+          data: inspect the run_log entry, fix the cause, and either complete the
+          week inside its 72-hour late window or document the gap."
             fi
             MESSAGE="${HEALTH_TITLE:-The weekly run for ${WEEK} failed its health check.}
 
@@ -413,8 +631,10 @@ jobs:
               fingerprint = `${week}/publish/FAILED`;
               body = [
                 `The weekly publish step failed for ${week}, so no artifacts were committed`,
-                `and the site still shows the previous week. Sampling lives on the EC2`,
-                `cohabit instance now; if the artifact wasn't in S3, check the orchestrator`,
+                `and the site still shows the previous week. If the failed step is "Check S3`,
+                `for the week's manifest", the week's 72-hour late window closed without`,
+                `data: the week is lost, so record it in data/gaps.jsonl and close this issue`,
+                `pointing at the entry. Otherwise check the orchestrator and late-retry`,
                 `Lambda CloudWatch logs.`,
                 ``,
                 `Run: ${run_url}`,
@@ -432,15 +652,15 @@ jobs:
                 ? [
                     `An on-cadence provider lost most or all of its samples for ${week}.`,
                     `Those cells are not measured this week. Fix the cause before the`,
-                    `provider's next scheduled run, record the loss in data/gaps.jsonl, and`,
-                    `decide per the no-backfill policy whether a recovery run is allowed.`,
+                    `provider's next scheduled run, record the loss in data/gaps.jsonl, or`,
+                    `complete the week inside its 72-hour late window (methodology #late-runs).`,
                   ]
                 : [
                     `The raw manifest/snapshot/run_log for ${week} were committed`,
                     `(append-only retention) and the site deploy went ahead, so this is a`,
                     `finding about the data rather than a publication outage. Inspect the`,
                     `run_log entry and the orchestrator Lambda CloudWatch logs, fix the cause,`,
-                    `and decide per the no-backfill policy whether to re-run or document the gap.`,
+                    `and either complete the week inside its 72-hour late window or document the gap.`,
                   ];
               body = [
                 `The weekly run for ${week} published its artifacts and failed its health check:`,
@@ -467,6 +687,32 @@ jobs:
               ].join("\n");
             }
             const marker = `<!-- meridian-fingerprint: ${fingerprint} -->`;
+            // A week that went pending and then failed for good: close the
+            // pending notice, pointing here, so only one issue stays open
+            // for the week. Best effort, like the dedupe below.
+            if (publishFailed) {
+              try {
+                const pendingMarker = `<!-- meridian-fingerprint: ${week}/publish/PENDING -->`;
+                const openIssues = await github.paginate(github.rest.issues.listForRepo, {
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  state: "open", labels: "pipeline", per_page: 100,
+                });
+                for (const issue of openIssues) {
+                  if (issue.pull_request || !(issue.body || "").includes(pendingMarker)) continue;
+                  await github.rest.issues.createComment({
+                    owner: context.repo.owner, repo: context.repo.repo,
+                    issue_number: issue.number,
+                    body: `The late window closed without data, or the publish failed for another reason. Superseded by the publish-failure issue for ${week}. Run: ${run_url}`,
+                  });
+                  await github.rest.issues.update({
+                    owner: context.repo.owner, repo: context.repo.repo,
+                    issue_number: issue.number, state: "closed", state_reason: "not_planned",
+                  });
+                }
+              } catch (err) {
+                core.warning(`could not close the pending notice: ${err.message}`);
+              }
+            }
             // Dedupe is best effort. If the lookup or the comment fails
             // (a 5xx, secondary rate limiting), fall through and open a
             // new issue: a duplicate is acceptable, a missing record is not.

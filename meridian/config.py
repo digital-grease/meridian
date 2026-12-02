@@ -72,9 +72,10 @@ class RunnerSpec(BaseModel):
     # being deleted. The config is part of the record of what ran when,
     # and a deleted entry would erase that record.
     #
-    # Bounds are compared against the run label, which run-weekly.sh
-    # sets to the ISO week of the day BEFORE the run starts (Monday
-    # 2026-10-19 runs as 2026-W42), never against the calendar week the
+    # Bounds are compared against the run label: the ISO week that ended
+    # before the run's scheduled Monday (Monday 2026-10-19 runs as
+    # 2026-W42, and so does a late run on the Tuesday to Thursday after
+    # it; meridian.sampling.weeks), never against the calendar week the
     # requests are sent in.
     first_week: str | None = None
     last_week: str | None = None
