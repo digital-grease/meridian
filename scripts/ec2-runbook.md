@@ -892,9 +892,12 @@ changes. Only the root volume is new.
 What meridian keeps on the root volume, and the bootstrap recreates: the
 `/etc/fstab` line for `/data/meridian`, the `meridian` and `ollama`
 users, the system ollama (0.23.1) and its unit, the `ollama-pinned` unit,
-`uv`, and `/etc/meridian/config.env`. Everything else (the repo, its
-`.venv`, uv's Python, both model stores, the pinned engine) is on the
-meridian data volume and is not touched.
+`uv`, and `/etc/meridian/config.env`. Until 2026-12 the repo's `.venv`
+also pointed at the AMI's `/usr/local/bin/python3.12`, so replacing the
+root broke it; the rebuild below moves it to a uv-managed Python under
+`/data/meridian/.local/share/uv/python`. Everything else (the repo, both
+model stores, the pinned engine) is on the meridian data volume and is
+not touched.
 
 Specter's user data re-runs on the new root's first boot. It finds
 specter's volume by its EBS volume ID, so it cannot mount meridian's
@@ -910,30 +913,60 @@ comment but the orchestrator's keeps the reaper away):
    both engines' `--version`, `ollama list` on `:11434` and `:11435`, and
    sha256 sums of `/usr/local/bin/ollama` and every file under
    `/usr/local/lib/ollama`. Copy those two paths there as well: they are
-   the exact control engine, restorable byte for byte.
-2. **Fingerprint.** As meridian, from the repo:
-   `uv run python scripts/env_fingerprint.py capture --out /data/meridian/maint/<date>/fingerprint-before.json`.
-   Every corpus prompt, both local models, temperature 0, twice each.
+   the exact control engine, restorable byte for byte. Copy
+   `/usr/local/bin/uv` and `uvx` too, and a tarball of
+   `/etc/systemd/system`.
+2. **Fingerprint.** Bring the checkout to `origin/main` the way the
+   wrapper does (`git fetch`, `git reset --hard origin/main`, then
+   `uv sync --frozen --group analysis-heavy --group changepoint`; a plain
+   `uv sync` removes those groups). Give `meridian` a folder
+   (`install -d -o meridian -g meridian /data/meridian/maint/<date>/fingerprint`),
+   then as meridian, from the repo:
+   `uv run python scripts/env_fingerprint.py capture --out /data/meridian/maint/<date>/fingerprint/before.json`.
+   Every corpus prompt, both local models, temperature 0, twice each,
+   about 15 minutes.
 3. **Snapshots** of the root volume and the meridian data volume.
-4. **Replace.** `aws ec2 create-replace-root-volume-task --instance-id
-   i-09453a7a969ca4ea5 --image-id <ami> --no-delete-replaced-root-volume`,
-   then poll `describe-replace-root-volume-tasks` until `succeeded`. The
-   instance reboots, which cancels the backstop: arm it again once SSM
-   answers.
+4. **Replace.** The task needs an AMI whose snapshot this account can
+   read. Amazon's Deep Learning AMIs fail with
+   `InvalidSnapshot.NotFound`, and `copy-image` refuses them too, so make
+   an AMI of our own first: launch a `t3.medium` from the public AMI in
+   the instance's subnet and security group, with
+   `--instance-initiated-shutdown-behavior stop` and user data that waits
+   for cloud-init, runs `cloud-init clean --logs --machine-id` and powers
+   off (`systemd-run --on-active=30 /bin/bash -c 'cloud-init status
+   --wait; cloud-init clean --logs --machine-id; sync; systemctl
+   poweroff'`). When it has stopped, `aws ec2 create-image` from it,
+   wait for `available`, check its `BootMode` (`uefi-preferred`) and
+   `PlatformDetails` match the current AMI, and terminate the builder.
+   Then `aws ec2 create-replace-root-volume-task --instance-id
+   i-09453a7a969ca4ea5 --image-id <own ami> --no-delete-replaced-root-volume`
+   and poll `describe-replace-root-volume-tasks` until `succeeded` (30 s
+   in 2026-12). A snapshot will not do: the task only takes snapshots
+   of the instance's own root volumes. The instance reboots, which
+   cancels the backstop: arm it again once SSM answers.
 5. **Check the mounts.** `findmnt /data` must be specter's volume
    (`lsblk -dno NAME,SERIAL` shows `vol02fb4ee2da4baf41f` on it), and
    `/var/log/specter-bootstrap.log` must show it found the volume.
+   `/var/lib/cloud/instances/` should list only this instance.
 6. **Rebuild.** As root: `mkdir -p /data/meridian && mount
-   LABEL=meridian-data /data/meridian`, then run
-   `/data/meridian/repo/scripts/ec2-bootstrap.sh` with
-   `MERIDIAN_VOLUME_ID=vol-08d8823e42d26e038` and the four
-   `MERIDIAN_UID`/`MERIDIAN_GID`/`OLLAMA_UID`/`OLLAMA_GID` values from
-   step 1. Put the saved `config.env` back. Compare the new ollama's
-   sha256 sums with step 1; if any differs, stop ollama, restore the
-   saved files and compare again. `ollama list` on both ports must match
-   step 1 digest for digest.
-7. **Fingerprint again** to `fingerprint-after.json`, then
-   `uv run python scripts/env_fingerprint.py compare before.json after.json`.
+   LABEL=meridian-data /data/meridian`. Put the saved `uv` binaries back
+   in `/usr/local/bin` first (step 1 copies them), or the bootstrap
+   installs the latest `uv`. Check whether step 1's IDs are free
+   (`getent passwd <uid>`, `getent group <gid>`): on Ubuntu 24.04, 996 is
+   `systemd-timesync` and group 997 is `crontab`, so the 22.04 IDs could
+   not be reused. Run `/data/meridian/repo/scripts/ec2-bootstrap.sh` with
+   `MERIDIAN_VOLUME_ID=vol-08d8823e42d26e038`, plus
+   `MERIDIAN_UID`/`MERIDIAN_GID`/`OLLAMA_UID`/`OLLAMA_GID` only where
+   they are free; otherwise the users get new IDs and the bootstrap
+   re-owns the volume. Compare the new ollama's sha256 sums with step 1;
+   if any differs, stop ollama, restore the saved files and compare
+   again. `ollama list` on both ports must match step 1 digest for
+   digest. Then, as meridian, rebuild the venv on a uv-managed Python,
+   which lives on the data volume and survives the next replacement:
+   `uv python install 3.12.10` and `uv sync --frozen --python 3.12.10
+   --group analysis-heavy --group changepoint`. Put `config.env` back.
+7. **Fingerprint again** to `fingerprint/after.json`, then
+   `uv run python scripts/env_fingerprint.py compare fingerprint/before.json fingerprint/after.json`.
    `identical` (exit 0) means the control group did not notice the
    change. `changed` (exit 1) is a step in the noise floor: the
    methodology page names the first week on the new OS and what moved.
@@ -971,8 +1004,10 @@ One-time setup, by the owner:
    the API key used, and two rules, each with `subject_prefix` set to one
    exact role ARN (specter's instance role, and
    `meridian-provider-probe`), audience `https://api.anthropic.com`,
-   scope `workspace:inference`. Note the organization ID, both rule IDs,
-   the service account ID and the workspace ID.
+   scope `workspace:developer` (the only workspace scope the Console
+   offers; the SDK sends no scope, the server takes it from the rule).
+   Note the organization ID, both rule IDs, the service account ID and
+   the workspace ID.
 3. `terraform.tfvars`: `anthropic_federation = { organization_id = ...,
    workspace_id = ..., service_account_id = ..., probe_rule_id = ... }`,
    then plan and apply. The probe switches to federation; the instance
@@ -984,22 +1019,30 @@ One-time setup, by the owner:
    `ANTHROPIC_WORKSPACE_ID`. Never set `ANTHROPIC_API_KEY` beside them:
    the pipeline refuses to start with both.
 
-Check it, on the instance as meridian with config.env loaded, one
-minimal request per Anthropic model and the stance classifier:
+Check it, on the instance as meridian with config.env loaded, with one
+small request to each Anthropic model still on the roster and to the
+stance classifier. The request is sent directly, so any failure raises;
+the runner's `prepare()` would log and swallow everything except auth
+and billing errors.
 
 ```bash
 set -a; . /etc/meridian/config.env; set +a
-uv run python - <<'PY'
+.venv/bin/python - <<'PY'
 import asyncio
+import anthropic
 from meridian.anthropic_auth import anthropic_client_auth
 from meridian.config import load_config
-from meridian.runners.anthropic import AnthropicRunner
 cfg = load_config()
-ids = {r.model_id for r in cfg.runners if r.provider == "anthropic" and r.enabled}
+ids = {r.model_id for r in cfg.runners
+       if r.provider == "anthropic" and r.enabled and not r.last_week}
 ids.add(cfg.stance.model_id)
-for model in sorted(ids):
-    asyncio.run(AnthropicRunner(model, **anthropic_client_auth()).prepare())
-    print("ok", model)
+async def main():
+    client = anthropic.AsyncAnthropic(**anthropic_client_auth())
+    for model in sorted(ids):
+        r = await client.messages.create(model=model, max_tokens=16,
+            messages=[{"role": "user", "content": "Reply with the word ok."}])
+        print(model, r.stop_reason, "".join(getattr(b, "text", "") for b in r.content))
+asyncio.run(main())
 PY
 ```
 
@@ -1009,8 +1052,10 @@ target must come back OK.
 When it fails, the token endpoint's 401 is deliberately opaque
 ("Authentication failed"). The reason is in the Console's Workload
 identity page, authentication history. The usual causes: the rule's
-`subject_prefix` is not the exact role ARN, the audience differs, or the
-account setting in step 1 is off (STS then refuses with
+`subject_prefix` is not the exact role ARN, the rule ID belongs to the
+other role (on 2026-12-05 the two were swapped at first: the rule IDs
+do not say whose they are, so test each from where it is used), the
+audience differs, or the account setting in step 1 is off (STS then refuses with
 `OutboundWebIdentityFederationDisabledException`, which the probe pages
 as AUTH). A refused exchange halts that runner for the week, the same
 as a revoked key.

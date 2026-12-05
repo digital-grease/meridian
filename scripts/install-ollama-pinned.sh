@@ -42,6 +42,12 @@ if [ ! -x "$PREFIX/bin/ollama" ]; then
   mkdir -p "$(dirname "$PREFIX")"
   mv "$tmp/x" "$PREFIX"
 fi
+# Root owns the engine: the pipeline user must not be able to change the
+# code the ollama user runs. ec2-bootstrap.sh hands all of /data/meridian
+# to meridian before calling this, so set it on every run, not only on
+# install.
+chown -R root:root "$MERIDIAN_HOME/engines"
+chmod -R go-w "$MERIDIAN_HOME/engines"
 
 mkdir -p "$MODELS"
 chown -R ollama:ollama "$MODELS"

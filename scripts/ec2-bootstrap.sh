@@ -138,9 +138,11 @@ fi
 # is the access path.
 #
 # MERIDIAN_UID / MERIDIAN_GID (optional) recreate the user with the IDs
-# it had before a root-volume replacement, so the data volume's existing
-# ownership is already right. Read them from `id meridian` before the
-# old root goes away.
+# it had before a root-volume replacement. Only pass IDs that are free on
+# the new OS: on Ubuntu 24.04, 996 is systemd-timesync and group 997 is
+# crontab, so the 22.04 IDs (meridian 997, ollama 996) cannot be reused.
+# Without them the user gets free IDs and the chown below, and the one in
+# step 4, re-own the data volume, which is what happened in 2026-12.
 if ! id -u "$MERIDIAN_USER" >/dev/null 2>&1; then
   if [ -n "${MERIDIAN_UID:-}" ]; then
     getent group "$MERIDIAN_USER" >/dev/null 2>&1 \
@@ -153,6 +155,9 @@ if ! id -u "$MERIDIAN_USER" >/dev/null 2>&1; then
   fi
 fi
 chown -R "$MERIDIAN_USER:$MERIDIAN_USER" "$MERIDIAN_HOME"
+# e2fsck expects root's lost+found; the pinned engine is set back to root
+# by install-ollama-pinned.sh in step 4b.
+chown root:root "$MERIDIAN_HOME/lost+found" 2>/dev/null || true
 
 # 4. Install the system ollama at exactly OLLAMA_SYSTEM_VERSION.
 #

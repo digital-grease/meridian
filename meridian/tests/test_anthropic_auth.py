@@ -291,7 +291,7 @@ class Recorder:
         return httpx.Response(
             200,
             json={"access_token": ACCESS_TOKEN, "token_type": "Bearer",
-                  "expires_in": 600, "scope": "workspace:inference"},
+                  "expires_in": 600, "scope": "workspace:developer"},
         )
 
     async def messages_endpoint(self, request: httpx.Request) -> httpx.Response:
