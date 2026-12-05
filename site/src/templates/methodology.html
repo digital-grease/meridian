@@ -275,6 +275,27 @@
       was not run again. No overlap week and no notice.</dd>
   </dl>
 
+  <p id="environment-changes">
+    <strong>Changes to the local models&rsquo; machine.</strong> We pin
+    each local model&rsquo;s weights by digest and its inference engine
+    by version, but its answers also pass through the operating system,
+    the kernel and the GPU driver, which can change a model&rsquo;s
+    output with identical weights. When any of those changes, we send
+    every corpus prompt to every local model at temperature 0 before and
+    after, compare the answers, and publish the result with the first
+    week on the new system.
+  </p>
+  <dl class="metric-glossary">
+    <dt>2026-12-05 &middot; Ubuntu 22.04 &rarr; 24.04</dt>
+    <dd>From <code>2026-W49</code>: Linux kernel 6.8.0-1050-aws to
+      7.0.0-1018-aws, NVIDIA driver 580.126.09 to 595.112.13, on the same
+      A10G GPU. Weights and engines unchanged (ollama 0.23.1 for
+      <code>llama3.2:3b</code>, 0.40.6 for <code>qwen3.6:27b</code>).
+      All 30 prompts, two temperature-0 answers each, came back byte for
+      byte identical on both models.
+      <a href="/reports/2026-12-05-os-upgrade/">Notice</a>.</dd>
+  </dl>
+
   <h2 id="metrics">Metrics</h2>
   <dl class="metric-glossary">
     <dt id="refusal-rate">Refusal rate</dt>
