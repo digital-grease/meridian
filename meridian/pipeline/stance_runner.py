@@ -13,7 +13,6 @@ would be confounded.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from meridian.analysis.stance import LLMStanceClassifier, StanceClassifier
@@ -29,8 +28,9 @@ def build_stance_classifier(
     if stance is disabled.
 
     The cache path in the spec is resolved against ``repo_root``.
-    Anthropic's API key comes from the ``ANTHROPIC_API_KEY`` env var
-    (the same convention runners use).
+    Credentials follow the same rule as the sampling runners: Workload
+    Identity Federation when it is configured, otherwise the
+    ``ANTHROPIC_API_KEY`` env var (see :mod:`meridian.anthropic_auth`).
     """
     if not spec.enabled:
         return None
@@ -43,9 +43,9 @@ def build_stance_classifier(
             f"only 'anthropic' is supported in v1."
         )
 
+    from meridian.anthropic_auth import anthropic_client_auth
     from meridian.runners.anthropic import AnthropicRunner
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    runner = AnthropicRunner(spec.model_id, api_key=api_key)
+    runner = AnthropicRunner(spec.model_id, **anthropic_client_auth())
     cache_path = (repo_root / spec.cache_path).resolve()
     return LLMStanceClassifier(runner, cache_path=cache_path)

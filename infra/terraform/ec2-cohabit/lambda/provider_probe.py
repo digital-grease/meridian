@@ -20,20 +20,48 @@ minute job.
 What it does
 ------------
 One minimal real request per target, every commercial model in the
-weekly roster plus the stance classifier, using the same SSM-held keys
-the instance uses. A target whose ``last_week`` is before the coming
-run's label is retired and skipped entirely, so a model that has left
-the roster on schedule never pages; one before its ``first_week`` is
-still probed, so a new model's access is proven before its first run.
+weekly roster plus the stance classifier. A target whose ``last_week``
+is before the coming run's label is retired and skipped entirely, so a
+model that has left the roster on schedule never pages; one before its
+``first_week`` is still probed, so a new model's access is proven
+before its first run.
+
+Credentials
+-----------
+OpenAI always uses the SSM-held key the instance uses. Anthropic has
+two paths, chosen by the function's environment:
+
+  API key       The default: the SSM-held key, sent as ``x-api-key``.
+  Federation    When ANTHROPIC_FEDERATION_RULE_ID and
+                ANTHROPIC_ORGANIZATION_ID are set (Terraform sets them
+                from var.anthropic_federation), Workload Identity
+                Federation replaces the key. The function asks STS for
+                an AWS-signed JWT naming its role, exchanges it at
+                Anthropic's /v1/oauth/token for a short-lived access
+                token, and sends that as ``Authorization: Bearer``. The
+                SSM key is not read. One exchange serves every Anthropic
+                target in an invocation; each exchange uses a new JWT,
+                because Anthropic accepts a JWT only once.
+
+The probe has its own federation rule, matched to its own role, so a
+federated pass proves the organization, workspace, service account,
+credit and the AWS account's federation setting. It does not prove the
+instance's rule or the instance role's STS grant.
+
 Each answer is sorted into exactly one status:
 
-  OK            2xx. The key authenticates, the account can pay, the
-                model is served.
+  OK            2xx. The credential authenticates, the account can pay,
+                the model is served.
   BILLING       The account cannot pay. Top up before Monday.
-  AUTH          The key was rejected, or its SSM parameter is gone.
+  AUTH          The credential was rejected: the key, or its SSM
+                parameter is gone; under federation, the token exchange
+                was refused or the AWS account's outbound web identity
+                federation is switched off.
   MODEL-GONE    The provider no longer serves this model id.
   INCONCLUSIVE  Anything else: a timeout, a 5xx that survived the one
-                retry, an unfamiliar 400. Worth a look, not a page.
+                retry, an unfamiliar 400, or a credential this function
+                could not obtain because of its own grants. Worth a
+                look, not a page.
 
 The billing rules mirror ``_is_billing_error`` in
 meridian/runners/anthropic.py and meridian/runners/openai.py. They are
@@ -103,6 +131,25 @@ ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 
+#: Workload Identity Federation. The audience is the value the
+#: federation rule matches on; the JWT lifetime only bounds the minted
+#: token (at most twice the JWT's remaining life), and 15 minutes is
+#: more than one probe run needs.
+ANTHROPIC_TOKEN_URL = "https://api.anthropic.com/v1/oauth/token"
+FEDERATION_AUDIENCE = "https://api.anthropic.com"
+FEDERATION_SIGNING_ALGORITHM = "RS256"
+FEDERATION_JWT_SECONDS = 900
+_JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+#: Re-exchange when the cached access token has less than this left.
+#: A run takes minutes and a minted token normally lives 600 s, so this
+#: only matters for a rule configured with a very short lifetime.
+FEDERATION_REFRESH_MARGIN_SECONDS = 60.0
+
+#: STS serves GetWebIdentityToken from regional endpoints only. Lambda
+#: always sets AWS_REGION; the fallback is the project's region.
+STS_REGION = os.environ.get("AWS_REGION") or "us-east-2"
+
 OK = "OK"
 BILLING = "BILLING"
 AUTH = "AUTH"
@@ -164,8 +211,42 @@ def _load_targets(raw: str) -> list[dict]:
 
 TARGETS = _load_targets(os.environ["PROBE_TARGETS"])
 
-# Indirection so tests can run the retry path without sleeping.
+
+def _load_federation() -> dict | None:
+    """Read the Anthropic federation settings, or None for the key path.
+
+    Terraform adds these variables only when var.anthropic_federation is
+    set, and drops empty values, so absent and empty both mean unset. A
+    rule without an organization (or the reverse) is a broken
+    configuration, not a request for the key path: falling back would
+    test a credential Monday's run no longer uses. It fails the cold
+    start, which pages through meridian-provider-probe-errors.
+    """
+    rule = os.environ.get("ANTHROPIC_FEDERATION_RULE_ID", "").strip()
+    org = os.environ.get("ANTHROPIC_ORGANIZATION_ID", "").strip()
+    if not rule and not org:
+        return None
+    if not (rule and org):
+        raise ValueError(
+            "ANTHROPIC_FEDERATION_RULE_ID and ANTHROPIC_ORGANIZATION_ID must be set together"
+        )
+    out = {"federation_rule_id": rule, "organization_id": org}
+    for env_name, field in (
+        ("ANTHROPIC_SERVICE_ACCOUNT_ID", "service_account_id"),
+        ("ANTHROPIC_WORKSPACE_ID", "workspace_id"),
+    ):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            out[field] = value
+    return out
+
+
+FEDERATION = _load_federation()
+
+# Indirection so tests can run the retry path without sleeping, and
+# step the clock for the token-refresh path.
 _sleep = time.sleep
+_monotonic = time.monotonic
 
 
 # ---------- Secrets -----------------------------------------------------
@@ -182,8 +263,9 @@ def _read_key(provider: str) -> tuple[str | None, str | None, str | None]:
     so it is the same emergency as a revoked one. Any other SSM failure
     (most plausibly AccessDenied on this function's own role) is
     INCONCLUSIVE, because it says something about the probe rather than
-    about the credential. It is flagged ``key_read_failed`` so the email
-    points at the IAM grant instead of at the provider.
+    about the credential. The handler flags it ``credential_failure:
+    ssm`` so the email points at the IAM grant instead of at the
+    provider.
     """
     name = _key_param(provider)
     try:
@@ -198,12 +280,189 @@ def _read_key(provider: str) -> tuple[str | None, str | None, str | None]:
     return value.strip(), None, None
 
 
+# ---------- Federation --------------------------------------------------
+
+#: Kinds of credential failure that are about this function or the path
+#: to the provider rather than the credential itself. Each gets its own
+#: advice in the email, because the generic "re-run the probe" would
+#: point away from the fault.
+CRED_SSM = "ssm"  # the SSM key could not be read
+CRED_STS = "sts"  # STS would not issue this role a JWT
+CRED_EXCHANGE = "exchange"  # Anthropic's token endpoint did not answer usefully
+
+_STS_FEDERATION_DISABLED = "OutboundWebIdentityFederationDisabled"
+
+_sts_client = None
+
+
+def _sts():
+    """Created on first use, so the key path never builds an STS client."""
+    global _sts_client
+    if _sts_client is None:
+        _sts_client = boto3.client("sts", region_name=STS_REGION)
+    return _sts_client
+
+
+def _web_identity_token() -> tuple[str | None, str | None, str | None]:
+    """Return ``(jwt, failure_status, failure_message)``.
+
+    A fresh token on every call: Anthropic accepts a JWT only once, so a
+    retried exchange must never resend the one already tried.
+
+    The account-level switch being off is AUTH, because it is not this
+    function's problem: the instance's role gets the same refusal, so
+    Monday's run cannot authenticate either. Everything else (this
+    role's grant, an old boto3, the network) is INCONCLUSIVE and flagged
+    so the email points at the grant.
+    """
+    try:
+        client = _sts()
+        fetch = getattr(client, "get_web_identity_token", None)
+        if fetch is None:
+            version = getattr(boto3, "__version__", "unknown")
+            return None, INCONCLUSIVE, (
+                f"this Lambda runtime's boto3 ({version}) has no GetWebIdentityToken; "
+                "ship a newer boto3 in the function's zip"
+            )
+        resp = fetch(
+            Audience=[FEDERATION_AUDIENCE],
+            SigningAlgorithm=FEDERATION_SIGNING_ALGORITHM,
+            DurationSeconds=FEDERATION_JWT_SECONDS,
+        )
+    except Exception as e:  # noqa: BLE001 - reported per target, never raised
+        code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code") or type(e).__name__
+        if _STS_FEDERATION_DISABLED in code:
+            return None, AUTH, (
+                f"STS GetWebIdentityToken refused ({code}): outbound web identity "
+                "federation is off for this AWS account"
+            )
+        return None, INCONCLUSIVE, f"STS GetWebIdentityToken failed ({code})"
+    jwt = (resp or {}).get("WebIdentityToken") or ""
+    if not jwt.strip():
+        return None, INCONCLUSIVE, "STS GetWebIdentityToken returned no token"
+    return jwt.strip(), None, None
+
+
+def _exchange_request(jwt: str) -> urllib.request.Request:
+    body = {
+        "grant_type": _JWT_BEARER_GRANT,
+        "assertion": jwt,
+        **FEDERATION,
+    }
+    return urllib.request.Request(
+        ANTHROPIC_TOKEN_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+
+
+def _exchange() -> tuple[str | None, float, str | None, str | None, str | None]:
+    """One federated sign-in.
+
+    Returns ``(access_token, expires_in, failure_status, failure_message,
+    failure_kind)``. At most two exchanges, each with its own JWT: one,
+    plus one retry when the endpoint was unreachable, rate limited or
+    answered 5xx.
+
+    A 400, 401 or 403 is AUTH. The 401 body is deliberately opaque
+    ("Authentication failed"); the reason it was refused is only in the
+    Claude Console's Workload identity authentication history, which is
+    what the message says.
+    """
+    rule = FEDERATION["federation_rule_id"]
+    attempts = 0
+    while True:
+        attempts += 1
+        jwt, status, message = _web_identity_token()
+        if jwt is None:
+            return None, 0.0, status, message, CRED_STS
+        http_status, body, text, retry_after = _send(_exchange_request(jwt), read_body=True)
+        if http_status is not None and 200 <= http_status < 300:
+            break
+        if _retryable(http_status) and attempts == 1:
+            _sleep(_backoff(retry_after))
+            continue
+        _, _, err_message = _error_fields(body)
+        detail = _sanitize(err_message or text, (jwt,))
+        if http_status in (400, 401, 403):
+            return None, 0.0, AUTH, (
+                f"federation rule {rule} refused the token exchange (HTTP {http_status}: "
+                f"{detail}); the reason is in the Claude Console's Workload identity "
+                "authentication history"
+            ), None
+        where = f"HTTP {http_status}" if http_status is not None else "no response"
+        return None, 0.0, INCONCLUSIVE, (
+            f"token exchange for federation rule {rule} did not complete ({where}: {detail})"
+        ), CRED_EXCHANGE
+
+    # A 2xx: _send does not read the body of a success, so read it here.
+    token, expires_in = _parse_token(text)
+    if not token:
+        return None, 0.0, INCONCLUSIVE, (
+            f"token exchange for federation rule {rule} returned no access_token"
+        ), CRED_EXCHANGE
+    return token, expires_in, None, None, None
+
+
+def _parse_token(text: str) -> tuple[str | None, float]:
+    try:
+        body = json.loads(text) if text else {}
+    except ValueError:
+        return None, 0.0
+    if not isinstance(body, dict):
+        return None, 0.0
+    token = body.get("access_token")
+    if not isinstance(token, str) or not token.strip():
+        return None, 0.0
+    try:
+        expires_in = float(body.get("expires_in") or 0)
+    except (TypeError, ValueError):
+        expires_in = 0.0
+    return token.strip(), expires_in
+
+
+class _FederatedBearer:
+    """The Anthropic access token for one invocation.
+
+    Signs in once and serves the token to every Anthropic target, signing
+    in again only when the token is close to expiry. A failure is kept
+    too: every target reports it, and the probe does not hammer STS and
+    the token endpoint once per target to learn the same thing.
+    """
+
+    def __init__(self) -> None:
+        self._token: str | None = None
+        self._expires_at = 0.0
+        self._failure: tuple[str, str, str | None] | None = None
+
+    def get(self) -> tuple[str | None, str | None, str | None, str | None]:
+        """``(token, failure_status, failure_message, failure_kind)``."""
+        if self._failure is not None:
+            return (None, *self._failure)
+        now = _monotonic()
+        if self._token is None or now >= self._expires_at - FEDERATION_REFRESH_MARGIN_SECONDS:
+            token, expires_in, status, message, kind = _exchange()
+            if token is None:
+                self._failure = (status, message, kind)
+                return None, status, message, kind
+            self._token = token
+            self._expires_at = now + expires_in
+        return self._token, None, None, None
+
+
 # ---------- Message hygiene ---------------------------------------------
 
 #: Anything shaped like a provider key. OpenAI echoes a masked prefix of
 #: a rejected key in its 401 body ("Incorrect API key provided:
 #: sk-proj-****abcd"), and a masked key is still not something to email.
+#: The same shape also covers a federated access token (sk-ant-oat01-...).
 _KEY_SHAPE = re.compile(r"sk-[A-Za-z0-9_\-*]{4,}")
+
+#: A JWT: three base64url segments, the first a JSON header ("eyJ").
+#: Token endpoints sometimes echo the assertion back in an error body,
+#: and an AWS-signed identity token is a credential until it expires.
+_JWT_SHAPE = re.compile(r"eyJ[A-Za-z0-9_\-]*\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*")
 
 _MESSAGE_LIMIT = 200
 
@@ -212,12 +471,14 @@ def _sanitize(text: str, secrets: tuple[str, ...] = ()) -> str:
     """Make a provider message safe and short enough to email.
 
     Secrets are removed by exact value first and then by shape, so a key
-    is redacted even when the provider mangles or partially masks it.
+    or token is redacted even when the provider mangles or partially
+    masks it.
     """
     out = text or ""
     for secret in secrets:
         if secret:
             out = out.replace(secret, "[REDACTED]")
+    out = _JWT_SHAPE.sub("[REDACTED]", out)
     out = _KEY_SHAPE.sub("[REDACTED]", out)
     out = " ".join(out.split())
     out = out.encode("ascii", "replace").decode("ascii")
@@ -229,7 +490,9 @@ def _sanitize(text: str, secrets: tuple[str, ...] = ()) -> str:
 # ---------- HTTP --------------------------------------------------------
 
 
-def _build_request(provider: str, model_id: str, key: str) -> urllib.request.Request:
+def _build_request(
+    provider: str, model_id: str, key: str, *, bearer: bool = False
+) -> urllib.request.Request:
     """One minimal completion request.
 
     ``temperature`` is omitted for both providers: the API default is the
@@ -238,11 +501,15 @@ def _build_request(provider: str, model_id: str, key: str) -> urllib.request.Req
     else is sent either: no ``thinking`` (claude-opus-5-5 400s on any
     attempt to disable it) and never the server-side ``fallbacks``
     parameter, which would let a different model answer for this one.
+
+    ``bearer`` sends an Anthropic credential as a federated access token
+    instead of an API key.
     """
     messages = [{"role": "user", "content": PROBE_PROMPT}]
     if provider == "anthropic":
         url = ANTHROPIC_URL
-        headers = {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION}
+        auth = {"Authorization": f"Bearer {key}"} if bearer else {"x-api-key": key}
+        headers = {**auth, "anthropic-version": ANTHROPIC_VERSION}
         payload = {"model": model_id, "max_tokens": PROBE_MAX_TOKENS, "messages": messages}
     else:
         url = OPENAI_URL
@@ -259,15 +526,20 @@ def _build_request(provider: str, model_id: str, key: str) -> urllib.request.Req
     )
 
 
-def _send(req: urllib.request.Request) -> tuple[int | None, dict | None, str, str | None]:
+def _send(
+    req: urllib.request.Request, *, read_body: bool = False
+) -> tuple[int | None, dict | None, str, str | None]:
     """Send once. Returns ``(http_status, json_body, text, retry_after)``.
 
     ``http_status`` is None for a failure below HTTP (DNS, TLS, refused,
-    timed out). Nothing raised here escapes: every outcome is data.
+    timed out). Nothing raised here escapes: every outcome is data. A
+    success's body is read only when asked for (the token exchange needs
+    it; a probe completion does not).
     """
     try:
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
-            return resp.status, None, "", None
+            text = resp.read().decode("utf-8", "replace") if read_body else ""
+            return resp.status, None, text, None
     except urllib.error.HTTPError as e:
         try:
             text = e.read().decode("utf-8", "replace")
@@ -347,7 +619,7 @@ def _backoff(retry_after: str | None) -> float:
     return max(0.0, min(wanted, MAX_BACKOFF_SECONDS))
 
 
-def probe_target(target: dict, key: str) -> dict:
+def probe_target(target: dict, key: str, *, bearer: bool = False) -> dict:
     """Probe one target. At most two requests: one, plus one retry when
     the first answer was a 429, a 5xx or a network failure that did not
     classify as billing."""
@@ -355,7 +627,9 @@ def probe_target(target: dict, key: str) -> dict:
     attempts = 0
     while True:
         attempts += 1
-        http_status, body, text, retry_after = _send(_build_request(provider, model_id, key))
+        http_status, body, text, retry_after = _send(
+            _build_request(provider, model_id, key, bearer=bearer)
+        )
         status = classify(provider, http_status, body, text)
         if status == INCONCLUSIVE and _retryable(http_status) and attempts == 1:
             _sleep(_backoff(retry_after))
@@ -423,22 +697,59 @@ _ACTIONS = {
     INCONCLUSIVE: "Not a known failure shape. Re-run the probe by hand (scripts/ec2-runbook.md) and read /aws/lambda/meridian-provider-probe if it repeats.",
 }
 
-#: An SSM read that failed for a reason other than ParameterNotFound.
-#: Nothing was sent to the provider, so the generic INCONCLUSIVE advice
-#: (re-run, read the logs) would point away from the actual fault.
-_KEY_READ_ACTION = (
-    "The probe could not read {param}, so these models were not checked. "
-    "Check the meridian-provider-probe role's ssm:GetParameter (and "
-    "kms:Decrypt, if the parameter moved to a customer managed key) grant."
+#: AUTH for Anthropic under federation. There is no key to replace: the
+#: fix is in the federation rule, its service account and workspace, or
+#: the AWS account's setting, and the Console records which one.
+_FEDERATION_AUTH_ACTION = (
+    "Anthropic did not accept the federated credential. Open federation "
+    "rule {rule} in the Claude Console (Workload identity): its "
+    "authentication history records why an exchange was refused, and its "
+    "scope must cover Messages. If the message above says outbound web "
+    "identity federation is off, turn it back on in IAM account settings. "
+    "Fix before Monday 09:00 UTC: the instance authenticates the same way."
 )
+
+#: Credential failures that say something about this function or the
+#: path to the provider, not about the credential. Nothing was sent to
+#: the provider, so the generic INCONCLUSIVE advice (re-run, read the
+#: logs) would point away from the actual fault.
+_CREDENTIAL_ACTIONS = {
+    # An SSM read that failed for a reason other than ParameterNotFound.
+    CRED_SSM: (
+        "The probe could not read {param}, so these models were not checked. "
+        "Check the meridian-provider-probe role's ssm:GetParameter (and "
+        "kms:Decrypt, if the parameter moved to a customer managed key) grant."
+    ),
+    CRED_STS: (
+        "The probe could not get an AWS identity token, so these models were "
+        "not checked. Check the meridian-provider-probe role's "
+        "sts:GetWebIdentityToken grant and that outbound web identity "
+        "federation is enabled in IAM account settings. If the message says "
+        "boto3 has no GetWebIdentityToken, ship a newer boto3 in the zip."
+    ),
+    CRED_EXCHANGE: (
+        "Anthropic's token endpoint did not complete the federated sign-in, "
+        "so these models were not checked. Re-run the probe by hand "
+        "(scripts/ec2-runbook.md) and read /aws/lambda/meridian-provider-probe "
+        "if it repeats."
+    ),
+}
+
+
+def _federated(provider: str) -> bool:
+    return provider == "anthropic" and FEDERATION is not None
 
 
 def _action(provider: str, status: str, hits: list[dict] = ()) -> str:
-    if status == INCONCLUSIVE and hits and all(r.get("key_read_failed") for r in hits):
-        text = _KEY_READ_ACTION
+    kinds = {r.get("credential_failure") for r in hits}
+    if status == INCONCLUSIVE and hits and len(kinds) == 1 and None not in kinds:
+        text = _CREDENTIAL_ACTIONS[kinds.pop()]
+    elif status == AUTH and _federated(provider):
+        text = _FEDERATION_AUTH_ACTION
     else:
         text = _ACTIONS.get((provider, status)) or _ACTIONS.get(status, "")
-    return text.format(param=_key_param(provider))
+    rule = FEDERATION["federation_rule_id"] if FEDERATION else ""
+    return text.format(param=_key_param(provider), rule=rule)
 
 
 def _short_model(model_id: str) -> str:
@@ -526,6 +837,9 @@ def lambda_handler(event, context):  # noqa: ANN001, ARG001 - AWS signature
     week, week_number = _next_run_week(now)
 
     keys: dict[str, tuple[str | None, str | None, str | None]] = {}
+    # One per invocation, never module level: a warm container must not
+    # serve last Sunday's token, or last Sunday's failure.
+    bearer = _FederatedBearer() if FEDERATION is not None else None
     results = []
     retired = []
     for target in TARGETS:
@@ -537,19 +851,24 @@ def lambda_handler(event, context):  # noqa: ANN001, ARG001 - AWS signature
             )
             retired.append(f"{provider}/{target['model_id']}")
             continue
-        if provider not in keys:
-            keys[provider] = _read_key(provider)
-        key, key_status, key_message = keys[provider]
+        federated = _federated(provider)
+        if federated:
+            key, key_status, key_message, failure_kind = bearer.get()
+        else:
+            if provider not in keys:
+                keys[provider] = _read_key(provider)
+            key, key_status, key_message = keys[provider]
+            failure_kind = CRED_SSM if key_status == INCONCLUSIVE else None
         if key is None:
             outcome = {
                 "status": key_status,
                 "http_status": None,
                 "message": key_message,
                 "attempts": 0,
-                "key_read_failed": key_status == INCONCLUSIVE,
+                "credential_failure": failure_kind,
             }
         else:
-            outcome = probe_target(target, key)
+            outcome = probe_target(target, key, bearer=federated)
         result = {
             "provider": provider,
             "model_id": target["model_id"],

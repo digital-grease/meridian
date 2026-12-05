@@ -78,3 +78,31 @@ resource "aws_iam_role_policy" "instance_meridian_ops" {
   role   = var.instance_role_name
   policy = data.aws_iam_policy_document.instance_meridian_ops.json
 }
+
+# Anthropic Workload Identity Federation. The pipeline asks STS for an
+# AWS-signed identity token (audience https://api.anthropic.com) and the
+# Anthropic SDK exchanges it for a short-lived access token, so the
+# instance needs no Anthropic key (meridian/anthropic_auth.py).
+#
+# The token's subject is this role's ARN, and the Anthropic federation
+# rule matches that exact ARN. The role is specter's, so anything running
+# as it could mint the same token; that is no wider than before, when the
+# same role could read the API key from SSM.
+#
+# GetWebIdentityToken has no resource to scope to. It also needs the
+# account-level "Outbound web identity federation" setting, which is
+# switched on once by hand (runbook: "Anthropic federation").
+data "aws_iam_policy_document" "instance_meridian_federation" {
+  statement {
+    sid       = "AnthropicFederationIdentityToken"
+    effect    = "Allow"
+    actions   = ["sts:GetWebIdentityToken"]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "instance_meridian_federation" {
+  name   = "meridian-instance-anthropic-federation"
+  role   = var.instance_role_name
+  policy = data.aws_iam_policy_document.instance_meridian_federation.json
+}

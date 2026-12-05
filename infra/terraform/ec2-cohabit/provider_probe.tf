@@ -52,6 +52,36 @@ data "aws_iam_policy_document" "provider_probe_inline" {
     actions   = ["sns:Publish"]
     resources = [aws_sns_topic.alerts.arn]
   }
+
+  statement {
+    sid    = "AnthropicFederationToken"
+    effect = "Allow"
+    # Workload Identity Federation for the Anthropic targets: STS signs a
+    # JWT naming this role, and Anthropic exchanges it for a short-lived
+    # token. The action takes no resource ARN, hence "*". Granted
+    # whether or not var.anthropic_federation is set, because it is
+    # inert until the function is told to federate, and having it in
+    # place first means setting the variable is the only step.
+    actions   = ["sts:GetWebIdentityToken"]
+    resources = ["*"]
+  }
+}
+
+# Federation settings for the function, present only when
+# var.anthropic_federation is set. The probe has its own rule, matched
+# to this function's role, not the instance's. Empty and null values are
+# dropped, so the function sees an unset variable, never a blank one
+# (a blank ANTHROPIC_* variable can win its slot in a credential chain).
+# try() keeps attribute access on a null object from failing the plan.
+locals {
+  provider_probe_federation_env = {
+    for k, v in {
+      ANTHROPIC_FEDERATION_RULE_ID = try(var.anthropic_federation.probe_rule_id, null)
+      ANTHROPIC_ORGANIZATION_ID    = try(var.anthropic_federation.organization_id, null)
+      ANTHROPIC_SERVICE_ACCOUNT_ID = try(var.anthropic_federation.service_account_id, null)
+      ANTHROPIC_WORKSPACE_ID       = try(var.anthropic_federation.workspace_id, null)
+    } : k => v if v != null && v != ""
+  }
 }
 
 resource "aws_iam_role_policy" "provider_probe_inline" {
@@ -82,13 +112,19 @@ resource "aws_lambda_function" "provider_probe" {
   timeout     = 600
   memory_size = 128
 
+  # ANTHROPIC_KEY_PARAM stays during the move to federation: with
+  # var.anthropic_federation unset the function uses the key, and the
+  # key remains the rollback until it is deleted.
   environment {
-    variables = {
-      SNS_TOPIC_ARN       = aws_sns_topic.alerts.arn
-      ANTHROPIC_KEY_PARAM = aws_ssm_parameter.anthropic_api_key.name
-      OPENAI_KEY_PARAM    = aws_ssm_parameter.openai_api_key.name
-      PROBE_TARGETS       = jsonencode(var.provider_probe_targets)
-    }
+    variables = merge(
+      {
+        SNS_TOPIC_ARN       = aws_sns_topic.alerts.arn
+        ANTHROPIC_KEY_PARAM = aws_ssm_parameter.anthropic_api_key.name
+        OPENAI_KEY_PARAM    = aws_ssm_parameter.openai_api_key.name
+        PROBE_TARGETS       = jsonencode(var.provider_probe_targets)
+      },
+      local.provider_probe_federation_env,
+    )
   }
 }
 

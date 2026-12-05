@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 
 import anthropic
 from anthropic import APIStatusError, AsyncAnthropic
+from anthropic.lib.credentials import AccessTokenProvider, WorkloadIdentityError
 
+from meridian.anthropic_auth import is_terminal_federation_error
 from meridian.runners._retry import with_retry
 from meridian.runners.base import (
     AuthError,
@@ -117,11 +119,23 @@ class AnthropicRunner(Runner):
         model_id: str,
         *,
         api_key: str | None = None,
+        credentials: AccessTokenProvider | None = None,
         client: AsyncAnthropic | None = None,
         max_tokens: int | None = None,
     ) -> None:
+        """``credentials`` (Workload Identity Federation, see
+        :mod:`meridian.anthropic_auth`) and ``api_key`` are alternatives;
+        passing both is refused rather than left to SDK precedence."""
+        if credentials is not None and api_key:
+            raise ValueError("pass api_key or credentials, not both")
         self.model_id = model_id
-        self.client = client or AsyncAnthropic(api_key=api_key)
+        if client is None:
+            client = (
+                AsyncAnthropic(credentials=credentials)
+                if credentials is not None
+                else AsyncAnthropic(api_key=api_key)
+            )
+        self.client = client
         self.max_tokens_override = max_tokens
 
     def supports_temperature(self, temperature: float) -> bool:
@@ -146,7 +160,7 @@ class AnthropicRunner(Runner):
                 max_tokens=_PROBE_MAX_TOKENS,
                 messages=[{"role": "user", "content": _PROBE_PROMPT}],
             )
-        except anthropic.APIError as e:
+        except _SDK_ERRORS as e:
             err = _map_error(e)
             if isinstance(err, (BillingError, AuthError)):
                 raise err from e
@@ -177,7 +191,7 @@ class AnthropicRunner(Runner):
             started = time.monotonic()
             try:
                 resp = await self.client.messages.create(**api_kwargs)
-            except anthropic.APIError as e:
+            except _SDK_ERRORS as e:
                 raise _map_error(e) from e
 
             latency_ms = int((time.monotonic() - started) * 1000)
@@ -249,12 +263,31 @@ def _is_billing_error(e: APIStatusError) -> bool:
     return _CREDIT_BALANCE_MARKER in message
 
 
-def _map_error(e: anthropic.APIError) -> RunnerError:
+#: What the SDK raises from a request. ``WorkloadIdentityError`` is not an
+#: ``APIError``: a failed federation exchange (or an identity token AWS
+#: would not issue) surfaces as it, and catching only ``APIError`` would
+#: let a broken federation rule escape ``prepare()`` instead of halting
+#: the runner the way a revoked key does.
+_SDK_ERRORS: tuple[type[BaseException], ...] = (anthropic.APIError, WorkloadIdentityError)
+
+
+def _map_error(e: anthropic.AnthropicError) -> RunnerError:
     """Translate an SDK exception into the runner error taxonomy.
 
     Billing is checked before anything else because Anthropic reports it
     under statuses that otherwise mean something retryable or generic.
+
+    A federation failure is an ``AuthError`` when it will not clear by
+    itself (the rule rejected the token, the role cannot get one), so the
+    runner halts once instead of failing every prompt. An unreachable
+    token endpoint or a throttled STS call is an ``UpstreamError`` and is
+    retried like any other transient failure.
     """
+    if isinstance(e, WorkloadIdentityError):
+        message = f"Anthropic federated sign-in failed: {e}"
+        if is_terminal_federation_error(e):
+            return AuthError(message)
+        return UpstreamError(message)
     if isinstance(e, APIStatusError) and _is_billing_error(e):
         return BillingError(str(e))
     if isinstance(e, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):

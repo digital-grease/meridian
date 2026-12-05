@@ -356,3 +356,24 @@ variable "provider_probe_targets" {
     error_message = "provider_probe_targets first_week / last_week must be null or an ISO week label like \"2026-W41\" (week 01-53, zero-padded)."
   }
 }
+
+variable "anthropic_federation" {
+  description = <<-EOT
+    Anthropic Workload Identity Federation settings for the provider probe.
+    When set, the probe authenticates its Anthropic targets with an
+    STS-signed JWT exchanged for a short-lived token, and stops reading the
+    SSM API key. null (the default) keeps the probe on the SSM key.
+
+    probe_rule_id is the probe's own federation rule (fdrl_...), matched to
+    the meridian-provider-probe role; the instance has a separate rule. The
+    IDs are not secrets, but set them in the gitignored terraform.tfvars so
+    they stay out of the public repo, like the alert email.
+  EOT
+  type = object({
+    organization_id    = string
+    workspace_id       = string
+    service_account_id = string
+    probe_rule_id      = string
+  })
+  default = null
+}

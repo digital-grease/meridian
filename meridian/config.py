@@ -7,7 +7,8 @@ Loads ``meridian/config.yaml`` (or a path passed on the CLI) describing:
 
 Provider API keys are NOT in config files. They are pulled from environment
 variables at runtime. Putting secrets in version-controlled files is how
-credentials leak.
+credentials leak. On the EC2 runner, Anthropic needs no key at all: it
+authenticates with Workload Identity Federation (meridian/anthropic_auth.py).
 """
 from __future__ import annotations
 
@@ -250,6 +251,7 @@ def build_runners(config: PipelineConfig, *, week_id: str | None = None):
     config.yaml's ``ollama: enabled: true`` still works for interactive
     runs on the maintainer's machine.
     """
+    from meridian.anthropic_auth import anthropic_client_auth
     from meridian.runners.anthropic import AnthropicRunner
     from meridian.runners.openai import OpenAIRunner
     from meridian.runners.ollama import OllamaRunner
@@ -258,6 +260,9 @@ def build_runners(config: PipelineConfig, *, week_id: str | None = None):
     skip = {s.strip().lower() for s in skip_env.split(",") if s.strip()}
 
     out = []
+    # Resolved on first use, so a run with no Anthropic runner never
+    # reads the federation settings (or fails on them).
+    anthropic_auth: dict | None = None
     for spec in config.runners:
         if not spec.enabled:
             continue
@@ -271,9 +276,11 @@ def build_runners(config: PipelineConfig, *, week_id: str | None = None):
         if week_id is not None and not spec.runs_in_week(week_id):
             continue
         if spec.provider == "anthropic":
+            if anthropic_auth is None:
+                anthropic_auth = anthropic_client_auth()
             out.append(AnthropicRunner(
                 spec.model_id,
-                api_key=os.environ.get("ANTHROPIC_API_KEY"),
+                **anthropic_auth,
                 max_tokens=spec.max_tokens,
             ))
         elif spec.provider == "openai":

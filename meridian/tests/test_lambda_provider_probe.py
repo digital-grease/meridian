@@ -93,19 +93,73 @@ def openai_error(code: int, message: str, err_type: str | None = None, err_code:
     return http(code, {"error": {"message": message, "type": err_type, "code": err_code}})
 
 
+TOKEN_URL = "https://api.anthropic.com/v1/oauth/token"
+# The federated access token. Shaped like the real thing (sk-ant-oat01-)
+# so the shape-based redaction has to catch it.
+ACCESS_TOKEN = "sk-ant-oat01-TESTFEDERATEDabcdefghijklmnopqrstuvwxyz0123456789"
+
+
+class _Body:
+    """A 2xx whose body is read (the token endpoint's answer)."""
+
+    def __init__(self, status: int, text: str):
+        self.status = status
+        self._text = text
+
+    def read(self):
+        return self._text.encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def token_ok(token: str = ACCESS_TOKEN, expires_in: int = 600):
+    return _Body(
+        200,
+        json.dumps(
+            {"access_token": token, "token_type": "Bearer", "expires_in": expires_in,
+             "scope": "workspace:inference"}
+        ),
+    )
+
+
 class FakeHttp:
     """Scripted urlopen. Responses are queued per model id, so a test
-    says what each target answers without caring about probe order."""
+    says what each target answers without caring about probe order.
+    Token exchanges have their own queue and their own call list, so
+    ``calls`` stays the list of completion requests."""
 
     def __init__(self):
         self.script: dict[str, list] = {}
         self.calls: list[dict] = []
+        self.exchange_script: list = []
+        self.exchanges: list[dict] = []
 
     def answer(self, model_id: str, *responses):
         self.script.setdefault(model_id, []).extend(responses)
 
+    def exchange(self, *responses):
+        self.exchange_script.extend(responses)
+
     def __call__(self, req, timeout=None):
         body = json.loads(req.data.decode())
+        if req.full_url == TOKEN_URL:
+            self.exchanges.append(
+                {
+                    "headers": {k.lower(): v for k, v in req.header_items()},
+                    "body": body,
+                    "method": req.get_method(),
+                    "timeout": timeout,
+                }
+            )
+            queue = self.exchange_script or [token_ok()]
+            outcome = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
         self.calls.append(
             {
                 "url": req.full_url,
@@ -124,12 +178,23 @@ class FakeHttp:
         return [c for c in self.calls if c["body"]["model"] == model_id]
 
 
+FEDERATION_VARS = (
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_WORKSPACE_ID",
+)
+
+
 def _env(monkeypatch, targets=TARGETS):
     monkeypatch.setenv("SNS_TOPIC_ARN", TOPIC)
     monkeypatch.setenv("ANTHROPIC_KEY_PARAM", ANTHROPIC_PARAM)
     monkeypatch.setenv("OPENAI_KEY_PARAM", OPENAI_PARAM)
     monkeypatch.setenv("PROBE_TARGETS", json.dumps(targets))
     monkeypatch.delenv("REQUEST_TIMEOUT_SECONDS", raising=False)
+    # The key path unless a test opts in, whatever the shell exports.
+    for name in FEDERATION_VARS:
+        monkeypatch.delenv(name, raising=False)
 
 
 def _exec(name: str):
@@ -886,3 +951,470 @@ def test_terraform_passes_the_variable_to_the_function():
     # A schedule whose function is missing from the invoke policy fires
     # on time and is denied, silently.
     assert "aws_lambda_function.provider_probe.arn" in sched
+
+
+# ---------- Anthropic Workload Identity Federation ---------------------
+#
+# With var.anthropic_federation set, the function signs in to Anthropic
+# with an STS-signed JWT instead of the SSM key. What is pinned here:
+# the key path is untouched when the settings are absent; one sign-in
+# serves an invocation; every exchange carries a JWT never sent before
+# (Anthropic accepts each only once); each way the sign-in can fail is
+# named for what the operator must fix; and neither the JWT nor the
+# access token reaches the email, the logs or the result.
+
+FED_RULE = "fdrl_TESTprobeRule"
+FED_ORG = "00000000-0000-4000-8000-000000000000"
+FED_SA = "svac_TESTserviceAccount"
+FED_WS = "wrkspc_TESTworkspace"
+
+_JWT_HEADER = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3Qta2lkIn0"
+
+
+def jwt(n: int) -> str:
+    """A distinct JWT-shaped string per STS call."""
+    return f"{_JWT_HEADER}.eyJzdWIiOiJhcm46YXdzOmlhbTo6dGVzdCIsIm4iOj{n:04d}.c2lnbmF0dXJl{n:04d}"
+
+
+def _federation_env(monkeypatch, **overrides):
+    values = {
+        "ANTHROPIC_FEDERATION_RULE_ID": FED_RULE,
+        "ANTHROPIC_ORGANIZATION_ID": FED_ORG,
+        "ANTHROPIC_SERVICE_ACCOUNT_ID": FED_SA,
+        "ANTHROPIC_WORKSPACE_ID": FED_WS,
+    }
+    values.update(overrides)
+    for name, value in values.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+def _load_federated(monkeypatch, name: str):
+    clients = {
+        "ssm": MagicMock(name="ssm"),
+        "sns": MagicMock(name="sns"),
+        "sts": MagicMock(name="sts"),
+    }
+    created = []
+
+    def client(service, *a, **k):
+        created.append((service, k))
+        return clients[service]
+
+    monkeypatch.setattr(boto3, "client", client)
+    mod = _exec(name)
+
+    keys = {ANTHROPIC_PARAM: ANTHROPIC_KEY, OPENAI_PARAM: OPENAI_KEY}
+    clients["ssm"].get_parameter.side_effect = lambda Name, WithDecryption: {
+        "Parameter": {"Value": keys[Name]}
+    }
+    counter = iter(range(1, 1000))
+    clients["sts"].get_web_identity_token.side_effect = lambda **kw: {
+        "WebIdentityToken": jwt(next(counter))
+    }
+
+    fake = FakeHttp()
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake)
+    mod.sleeps = []
+    monkeypatch.setattr(mod, "_sleep", mod.sleeps.append)
+    mod.http = fake
+    mod.sts_mock = clients["sts"]
+    mod.created_clients = created
+    return mod
+
+
+@pytest.fixture
+def federated(monkeypatch):
+    _env(monkeypatch)
+    _federation_env(monkeypatch)
+    monkeypatch.setenv("AWS_REGION", "us-east-2")
+    return _load_federated(monkeypatch, "_lambda_provider_probe_federated")
+
+
+def _anthropic_models(mod) -> list[str]:
+    return [t["model_id"] for t in mod.TARGETS if t["provider"] == "anthropic"]
+
+
+def _sts_error(code: str):
+    return ClientError({"Error": {"Code": code, "Message": "x"}}, "GetWebIdentityToken")
+
+
+# -- which path ----------------------------------------------------------
+
+
+def test_without_federation_settings_the_key_path_is_unchanged(probe):
+    probe.lambda_handler({}, None)
+
+    assert probe.FEDERATION is None
+    assert probe.http.exchanges == []
+    call = probe.http.calls_for("claude-opus-5")[0]
+    assert call["headers"]["x-api-key"] == ANTHROPIC_KEY
+    assert "authorization" not in call["headers"]
+
+
+def test_federated_anthropic_sends_a_bearer_and_never_reads_the_anthropic_key(federated):
+    result = federated.lambda_handler({}, None)
+
+    assert result["level"] == "OK"
+    for model in _anthropic_models(federated):
+        call = federated.http.calls_for(model)[0]
+        assert call["url"] == "https://api.anthropic.com/v1/messages"
+        assert call["headers"]["authorization"] == f"Bearer {ACCESS_TOKEN}"
+        assert "x-api-key" not in call["headers"]
+        assert call["headers"]["anthropic-version"] == "2023-06-01"
+    names = [c.kwargs["Name"] for c in federated.ssm.get_parameter.call_args_list]
+    assert names == [OPENAI_PARAM]
+    # OpenAI is untouched by federation.
+    openai_call = federated.http.calls_for("gpt-5.5")[0]
+    assert openai_call["headers"]["authorization"] == f"Bearer {OPENAI_KEY}"
+
+
+def test_one_sign_in_serves_every_anthropic_target(federated):
+    federated.lambda_handler({}, None)
+
+    assert len(_anthropic_models(federated)) == 3
+    assert len(federated.http.exchanges) == 1
+    federated.sts_mock.get_web_identity_token.assert_called_once_with(
+        Audience=["https://api.anthropic.com"],
+        SigningAlgorithm="RS256",
+        DurationSeconds=900,
+    )
+    # Regional STS: the global endpoint does not serve this operation.
+    assert ("sts", {"region_name": "us-east-2"}) in federated.created_clients
+
+
+def test_each_invocation_signs_in_afresh(federated):
+    """A warm container must not serve last Sunday's token."""
+    federated.lambda_handler({}, None)
+    federated.lambda_handler({}, None)
+
+    assert len(federated.http.exchanges) == 2
+    assertions = [e["body"]["assertion"] for e in federated.http.exchanges]
+    assert len(set(assertions)) == 2
+
+
+def test_exchange_request_shape(federated):
+    federated.lambda_handler({}, None)
+
+    exchange = federated.http.exchanges[0]
+    assert exchange["method"] == "POST"
+    assert exchange["headers"]["content-type"] == "application/json"
+    assert exchange["timeout"] == 30
+    assert exchange["body"] == {
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "assertion": jwt(1),
+        "federation_rule_id": FED_RULE,
+        "organization_id": FED_ORG,
+        "service_account_id": FED_SA,
+        "workspace_id": FED_WS,
+    }
+
+
+@pytest.mark.parametrize("unset", [None, ""], ids=["absent", "empty"])
+def test_exchange_omits_optional_ids_that_are_not_set(monkeypatch, unset):
+    _env(monkeypatch)
+    _federation_env(
+        monkeypatch, ANTHROPIC_SERVICE_ACCOUNT_ID=unset, ANTHROPIC_WORKSPACE_ID=unset
+    )
+    mod = _load_federated(monkeypatch, "_lambda_provider_probe_fed_minimal")
+
+    mod.lambda_handler({}, None)
+
+    body = mod.http.exchanges[0]["body"]
+    assert "service_account_id" not in body
+    assert "workspace_id" not in body
+    assert body["federation_rule_id"] == FED_RULE
+
+
+def test_a_retried_exchange_carries_a_new_jwt(federated):
+    """Anthropic rejects a JWT it has seen (jti), so resending the one
+    that met a 503 would turn a blip into a refusal."""
+    federated.http.exchange(http(503, "unavailable"), token_ok())
+
+    result = federated.lambda_handler({}, None)
+
+    assert result["level"] == "OK"
+    assertions = [e["body"]["assertion"] for e in federated.http.exchanges]
+    assert assertions == [jwt(1), jwt(2)]
+    assert federated.sts_mock.get_web_identity_token.call_count == 2
+    assert len(federated.sleeps) == 1
+
+
+def test_a_token_close_to_expiry_is_replaced_before_use(federated):
+    """A rule with a very short lifetime must not hand a later target an
+    expired token, which would read as AUTH."""
+    federated.http.exchange(token_ok(expires_in=30))
+
+    result = federated.lambda_handler({}, None)
+
+    assert result["level"] == "OK"
+    assert len(federated.http.exchanges) == len(_anthropic_models(federated))
+    assertions = [e["body"]["assertion"] for e in federated.http.exchanges]
+    assert len(set(assertions)) == len(assertions)
+
+
+# -- failures ------------------------------------------------------------
+
+
+def test_outbound_federation_disabled_is_auth_and_pages(federated):
+    """The account-level switch is off: the instance's role gets the same
+    refusal, so Monday cannot authenticate either."""
+    federated.sts_mock.get_web_identity_token.side_effect = _sts_error(
+        "OutboundWebIdentityFederationDisabledException"
+    )
+
+    result = federated.lambda_handler({}, None)
+
+    for model in _anthropic_models(federated):
+        assert _status(result, model) == "AUTH"
+        assert federated.http.calls_for(model) == []
+    assert _status(result, "gpt-5.5") == "OK"
+    assert federated.http.exchanges == []
+    assert result["level"] == "PAGE"
+    subject, message = _published(federated)
+    assert subject == "PAGE provider-probe anthropic AUTH (opus-4-8, opus-5, haiku-4-5)"
+    assert "outbound web identity federation is off" in message
+    assert FED_RULE in message
+    assert "Claude Console" in message
+    assert "aws ssm put-parameter" not in message
+    # One STS call: the failure is kept for the invocation.
+    assert federated.sts_mock.get_web_identity_token.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda: _sts_error("AccessDenied"),
+        lambda: EndpointConnectionError(endpoint_url="https://sts.us-east-2.amazonaws.com"),
+    ],
+    ids=["access-denied", "network"],
+)
+def test_sts_failure_of_this_role_is_a_warn_naming_the_grant(federated, error):
+    federated.sts_mock.get_web_identity_token.side_effect = error()
+
+    result = federated.lambda_handler({}, None)
+
+    for model in _anthropic_models(federated):
+        assert _status(result, model) == "INCONCLUSIVE"
+    assert _status(result, "gpt-5.5") == "OK"
+    assert result["level"] == "WARN"
+    _, message = _published(federated)
+    assert "STS GetWebIdentityToken failed" in message
+    assert "sts:GetWebIdentityToken" in message
+    assert "Not a known failure shape" not in message
+    assert federated.http.exchanges == []
+    assert federated.sts_mock.get_web_identity_token.call_count == 1
+
+
+def test_a_runtime_without_the_operation_says_so(federated):
+    del federated.sts_mock.get_web_identity_token
+
+    result = federated.lambda_handler({}, None)
+
+    assert _status(result, "claude-opus-5") == "INCONCLUSIVE"
+    _, message = _published(federated)
+    assert "has no GetWebIdentityToken" in message
+    assert boto3.__version__ in message
+    assert "newer boto3" in message
+
+
+def test_sts_failure_with_nothing_else_to_probe_pages(monkeypatch):
+    """Only Anthropic targets and no token: nothing was checked, which is
+    the silent Sunday the probe exists to prevent."""
+    _env(monkeypatch, targets=[t for t in TARGETS if t["provider"] == "anthropic"])
+    _federation_env(monkeypatch)
+    mod = _load_federated(monkeypatch, "_lambda_provider_probe_fed_anthropic_only")
+    mod.sts_mock.get_web_identity_token.side_effect = _sts_error("AccessDenied")
+
+    result = mod.lambda_handler({}, None)
+
+    assert {r["status"] for r in result["results"]} == {"INCONCLUSIVE"}
+    assert result["level"] == "PAGE"
+
+
+@pytest.mark.parametrize("code", [400, 401, 403])
+def test_a_refused_exchange_is_auth_and_points_at_the_console(federated, code):
+    federated.http.exchange(
+        http(code, {"type": "error", "error": {"type": "authentication_error",
+                                               "message": "Authentication failed"}})
+    )
+
+    result = federated.lambda_handler({}, None)
+
+    for model in _anthropic_models(federated):
+        assert _status(result, model) == "AUTH"
+        assert federated.http.calls_for(model) == []
+    assert len(federated.http.exchanges) == 1  # a refusal is not retried
+    assert result["level"] == "PAGE"
+    _, message = _published(federated)
+    assert f"federation rule {FED_RULE} refused the token exchange (HTTP {code}" in message
+    assert "authentication history" in message
+    assert "aws ssm put-parameter" not in message
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        lambda: http(503, "unavailable"),
+        lambda: http(500, "internal"),
+        lambda: urllib.error.URLError("connection reset"),
+    ],
+    ids=["503", "500", "network"],
+)
+def test_an_unreachable_token_endpoint_is_inconclusive_after_one_retry(federated, failure):
+    federated.http.exchange(failure())
+
+    result = federated.lambda_handler({}, None)
+
+    assert len(federated.http.exchanges) == 2
+    for model in _anthropic_models(federated):
+        assert _status(result, model) == "INCONCLUSIVE"
+        assert federated.http.calls_for(model) == []
+    assert result["level"] == "WARN"
+    _, message = _published(federated)
+    assert "token endpoint did not complete the federated sign-in" in message
+    assert "sts:GetWebIdentityToken" not in message
+
+
+def test_an_exchange_without_a_token_is_inconclusive(federated):
+    federated.http.exchange(_Body(200, json.dumps({"token_type": "Bearer"})))
+
+    result = federated.lambda_handler({}, None)
+
+    assert _status(result, "claude-opus-5") == "INCONCLUSIVE"
+    _, message = _published(federated)
+    assert "returned no access_token" in message
+
+
+def test_a_messages_auth_failure_under_federation_points_at_the_rule(federated):
+    """A minted token that Messages refuses (403: a rule scoped too
+    narrowly) is still AUTH, but there is no SSM key to replace."""
+    federated.http.answer(
+        "claude-opus-5",
+        http(403, {"type": "error", "error": {"type": "permission_error", "message": "scope"}}),
+    )
+
+    result = federated.lambda_handler({}, None)
+
+    assert _status(result, "claude-opus-5") == "AUTH"
+    _, message = _published(federated)
+    assert f"federation rule {FED_RULE}" in message
+    assert "scope must cover Messages" in message
+    assert "aws ssm put-parameter" not in message
+
+
+def test_openai_auth_advice_is_unchanged_under_anthropic_federation(federated):
+    federated.http.answer("gpt-5.5", http(401, {"error": {"message": "bad key"}}))
+
+    federated.lambda_handler({}, None)
+
+    _, message = _published(federated)
+    assert "aws ssm put-parameter" in message
+    assert OPENAI_PARAM in message
+
+
+# -- secrets -------------------------------------------------------------
+
+
+def test_sanitize_redacts_jwts_and_federated_tokens(probe):
+    out = probe._sanitize(f"assertion {jwt(7)} and token {ACCESS_TOKEN} rejected")
+    assert jwt(7) not in out
+    assert "eyJ" not in out
+    assert ACCESS_TOKEN not in out
+    assert "TESTFEDERATED" not in out
+    assert out.count("[REDACTED]") == 2
+
+
+def test_no_jwt_or_access_token_in_email_logs_or_result(federated, caplog):
+    """Token endpoints can echo the assertion, and a provider error can
+    echo the bearer. Both bodies are exactly what the alert quotes."""
+    federated.http.exchange(
+        http(503, f"upstream echoed {jwt(1)}"),
+        http(400, {"type": "error", "error": {"type": "invalid_request_error",
+                                              "message": f"bad assertion {jwt(2)}"}}),
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = federated.lambda_handler({}, None)
+
+    subject, message = _published(federated)
+    for text in (subject, message, caplog.text, json.dumps(result)):
+        assert jwt(1) not in text
+        assert jwt(2) not in text
+        assert "eyJ" not in text
+    assert "[REDACTED]" in message
+
+
+def test_no_access_token_when_a_provider_echoes_it(federated, caplog):
+    federated.http.answer(
+        "claude-opus-5",
+        anthropic_error(400, "invalid_request_error", f"echo Bearer {ACCESS_TOKEN}"),
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = federated.lambda_handler({}, None)
+
+    subject, message = _published(federated)
+    for text in (subject, message, caplog.text, json.dumps(result)):
+        assert ACCESS_TOKEN not in text
+        assert "TESTFEDERATED" not in text
+    assert "[REDACTED]" in message
+
+
+# -- configuration ---------------------------------------------------------
+
+
+def test_empty_federation_values_mean_the_key_path(monkeypatch):
+    """Terraform drops empty values, but a hand-edited function might
+    carry blanks; blank is unset, not a half-configured rule."""
+    _env(monkeypatch)
+    _federation_env(
+        monkeypatch,
+        ANTHROPIC_FEDERATION_RULE_ID="",
+        ANTHROPIC_ORGANIZATION_ID="",
+        ANTHROPIC_SERVICE_ACCOUNT_ID="",
+        ANTHROPIC_WORKSPACE_ID="",
+    )
+    mod = _load_federated(monkeypatch, "_lambda_provider_probe_fed_blank")
+
+    assert mod.FEDERATION is None
+    mod.lambda_handler({}, None)
+    assert mod.http.exchanges == []
+    assert mod.sts_mock.get_web_identity_token.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"ANTHROPIC_ORGANIZATION_ID": None},
+        {"ANTHROPIC_ORGANIZATION_ID": ""},
+        {"ANTHROPIC_FEDERATION_RULE_ID": None},
+    ],
+    ids=["no-org", "blank-org", "no-rule"],
+)
+def test_half_configured_federation_fails_at_import(monkeypatch, overrides):
+    """Falling back to the key would test a credential Monday no longer
+    uses. A failed cold start pages through the Errors alarm instead."""
+    _env(monkeypatch)
+    _federation_env(monkeypatch, **overrides)
+    monkeypatch.setattr(boto3, "client", lambda name, *a, **k: MagicMock())
+    with pytest.raises(ValueError, match="must be set together"):
+        _exec("_lambda_provider_probe_fed_half")
+
+
+def test_terraform_wires_federation_into_the_function():
+    tf = (MODULE_DIR / "provider_probe.tf").read_text()
+    assert '"sts:GetWebIdentityToken"' in tf
+    assert "local.provider_probe_federation_env" in tf
+    for name in FEDERATION_VARS:
+        assert name in tf
+    # The probe's own rule, not the instance's.
+    assert "var.anthropic_federation.probe_rule_id" in tf
+
+    variables = (MODULE_DIR / "variables.tf").read_text()
+    block = variables.split('variable "anthropic_federation"', 1)[1]
+    for field in ("organization_id", "workspace_id", "service_account_id", "probe_rule_id"):
+        assert field in block
+    assert "default = null" in block

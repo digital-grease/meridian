@@ -29,7 +29,11 @@ The companion modules are:
 - **SSM Parameter Store** entries for `ANTHROPIC_API_KEY` and
   `OPENAI_API_KEY` (`SecureString`). Terraform creates the parameter
   shells with placeholders; you populate the real values via aws-cli
-  (see "After apply" below).
+  (see "After apply" below). The Anthropic key is being retired:
+  Anthropic is reached with Workload Identity Federation instead
+  (`sts:GetWebIdentityToken` on the instance and probe roles, settings
+  in `var.anthropic_federation`). Setup and retirement are in
+  `scripts/ec2-runbook.md` under "Anthropic federation".
 - **SNS topic** `meridian-pipeline-alerts` with an email subscription.
   Receives deferral and failure notifications.
 - **Lambda** `meridian-orchestrator` (Python 3.12, ~150 LoC). Fires on

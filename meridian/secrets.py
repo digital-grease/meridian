@@ -22,6 +22,13 @@ Environment-variable convention:
 Each ``*_PATH`` is optional; if omitted, that key isn't fetched. boto3
 is imported lazily so configurations that don't use SSM don't pay the
 import cost.
+
+The Anthropic key is skipped when Workload Identity Federation is
+configured (``ANTHROPIC_FEDERATION_RULE_ID`` is set, see
+:mod:`meridian.anthropic_auth`). Federation refuses to start next to a
+key, so fetching one would only turn a leftover ``*_ANTHROPIC_PATH``
+line into a failed run; skipping it keeps rollback a one-line edit of
+``config.env`` in either direction.
 """
 from __future__ import annotations
 
@@ -49,12 +56,22 @@ def resolve_ssm_secrets() -> None:
     if os.environ.get("MERIDIAN_SECRETS_SSM") != "1":
         return
 
+    # Imported here, not at module level: it pulls in the anthropic SDK,
+    # and only the SSM-enabled path (the instance) needs it.
+    from meridian.anthropic_auth import federation_configured  # noqa: PLC0415
+
     pending: list[tuple[str, str]] = []
     for env_target, path_var in _SECRET_PATHS.items():
         if env_target in os.environ and os.environ[env_target]:
             continue
         ssm_path = os.environ.get(path_var)
         if not ssm_path:
+            continue
+        if env_target == "ANTHROPIC_API_KEY" and federation_configured():
+            _log.info(
+                "not fetching %s from %s: Workload Identity Federation is configured",
+                env_target, ssm_path,
+            )
             continue
         pending.append((env_target, ssm_path))
 
