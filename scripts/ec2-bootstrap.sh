@@ -16,9 +16,17 @@
 #      in real values after running this script (see ec2-runbook.md).
 #
 # Designed to be re-runnable: every step checks current state before
-# acting. Safe to invoke twice.
+# acting. Safe to invoke twice. It is also the rebuild path after the
+# root volume is replaced (OS upgrade): everything meridian keeps on the
+# root volume is recreated here, and everything else is on the data
+# volume. Pass MERIDIAN_VOLUME_ID, and MERIDIAN_UID/MERIDIAN_GID plus
+# OLLAMA_UID/OLLAMA_GID from the old root, in that case (runbook:
+# "Replacing the root volume").
 #
-# AMI assumption: the specter Deep Learning AMI (Ubuntu 22.04 base).
+# AMI assumption: specter's AWS Deep Learning AMI, "Deep Learning OSS
+# Nvidia Driver AMI GPU PyTorch ... (Ubuntu 24.04)" since 2026-12. It
+# supplies the NVIDIA driver; both ollama engines bring their own CUDA
+# libraries.
 
 set -euxo pipefail
 
@@ -128,16 +136,65 @@ fi
 # 3. Create the meridian system user. Owns /data/meridian and runs the
 # pipeline. Locked password (no console login) — ssm session-manager
 # is the access path.
+#
+# MERIDIAN_UID / MERIDIAN_GID (optional) recreate the user with the IDs
+# it had before a root-volume replacement, so the data volume's existing
+# ownership is already right. Read them from `id meridian` before the
+# old root goes away.
 if ! id -u "$MERIDIAN_USER" >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir "$MERIDIAN_HOME" \
-          --shell /bin/bash "$MERIDIAN_USER"
+  if [ -n "${MERIDIAN_UID:-}" ]; then
+    getent group "$MERIDIAN_USER" >/dev/null 2>&1 \
+      || groupadd --system --gid "${MERIDIAN_GID:-$MERIDIAN_UID}" "$MERIDIAN_USER"
+    useradd --system --uid "$MERIDIAN_UID" --gid "$MERIDIAN_USER" \
+            --home-dir "$MERIDIAN_HOME" --shell /bin/bash "$MERIDIAN_USER"
+  else
+    useradd --system --create-home --home-dir "$MERIDIAN_HOME" \
+            --shell /bin/bash "$MERIDIAN_USER"
+  fi
 fi
 chown -R "$MERIDIAN_USER:$MERIDIAN_USER" "$MERIDIAN_HOME"
 
-# 4. Install ollama. Idempotent: the official installer is a no-op when
-# the latest version is already present.
-if ! command -v ollama >/dev/null 2>&1; then
-  curl -fsSL https://ollama.com/install.sh | sh
+# 4. Install the system ollama at exactly OLLAMA_SYSTEM_VERSION.
+#
+# This engine serves llama3.2:3b, the control model, and it is never
+# upgraded: the digest pin in config.yaml fixes the weights, not the
+# engine, and a new engine can move the noise floor with byte-identical
+# weights (see install-ollama-pinned.sh). The upstream installer installs
+# the LATEST release unless told otherwise, so an unpinned call here
+# would silently change the control on any rebuild of the root volume.
+#
+# An ollama that is already present at another version is a stop, not
+# something to fix in place: changing it is a methodology decision.
+OLLAMA_SYSTEM_VERSION="0.23.1"
+ollama_reports() {
+  # The CLI panics without $HOME (SSM's shell has none).
+  env HOME="${HOME:-/root}" ollama --version 2>&1 | grep -qF "$1"
+}
+if command -v ollama >/dev/null 2>&1; then
+  if ! ollama_reports "$OLLAMA_SYSTEM_VERSION"; then
+    echo "ERROR: system ollama is not $OLLAMA_SYSTEM_VERSION:"
+    env HOME="${HOME:-/root}" ollama --version 2>&1 || true
+    echo "Refusing to continue: the control model's engine must not change silently."
+    exit 1
+  fi
+else
+  # Recreate the service user with its previous IDs, when given, before
+  # the installer would create it with whatever IDs are free. The model
+  # stores on the data volume are owned by those IDs. The installer
+  # skips creating a user that exists and still adds it to the GPU
+  # (render, video) groups.
+  if [ -n "${OLLAMA_UID:-}" ] && ! id -u ollama >/dev/null 2>&1; then
+    getent group ollama >/dev/null 2>&1 \
+      || groupadd --system --gid "${OLLAMA_GID:-$OLLAMA_UID}" ollama
+    useradd --system --uid "$OLLAMA_UID" --gid ollama --shell /bin/false \
+            --create-home --home-dir /usr/share/ollama ollama
+  fi
+  curl -fsSL https://ollama.com/install.sh | env OLLAMA_VERSION="$OLLAMA_SYSTEM_VERSION" sh
+  if ! ollama_reports "$OLLAMA_SYSTEM_VERSION"; then
+    echo "ERROR: the installer did not produce ollama $OLLAMA_SYSTEM_VERSION:"
+    env HOME="${HOME:-/root}" ollama --version 2>&1 || true
+    exit 1
+  fi
 fi
 
 # Override the systemd service to put model files on /data/meridian
@@ -198,11 +255,20 @@ SNS_TOPIC_ARN="REPLACE-WITH-SNS-TOPIC-ARN"
 # AWS region — same as specter / S3 / SSM parameters.
 AWS_DEFAULT_REGION="us-east-2"
 
-# SSM Parameter Store paths for provider API keys. Match var.*_param_name
-# defaults in the Terraform module; only override if you customised those.
+# SSM Parameter Store path for the OpenAI key. Matches
+# var.openai_param_name in the Terraform module.
 MERIDIAN_SECRETS_SSM="1"
-MERIDIAN_SECRETS_SSM_ANTHROPIC_PATH="/meridian/anthropic-api-key"
 MERIDIAN_SECRETS_SSM_OPENAI_PATH="/meridian/openai-api-key"
+
+# Anthropic: Workload Identity Federation, no key. The instance role gets
+# an AWS-signed identity token from STS and the SDK exchanges it for a
+# short-lived Anthropic token (meridian/anthropic_auth.py). IDs come from
+# the Claude Console's Workload identity page; none is a secret. Never set
+# ANTHROPIC_API_KEY here: the pipeline refuses to start with both.
+ANTHROPIC_FEDERATION_RULE_ID="REPLACE-WITH-INSTANCE-RULE-ID"
+ANTHROPIC_ORGANIZATION_ID="REPLACE-WITH-ORGANIZATION-UUID"
+ANTHROPIC_SERVICE_ACCOUNT_ID="REPLACE-WITH-SERVICE-ACCOUNT-ID"
+ANTHROPIC_WORKSPACE_ID="REPLACE-WITH-WORKSPACE-ID"
 
 # S3 archive — must match storage.s3 in meridian/config.yaml. The
 # wrapper reads these to pre-sync raw before each run, so the
