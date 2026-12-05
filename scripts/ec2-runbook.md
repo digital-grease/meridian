@@ -879,3 +879,146 @@ stating (2026-W45's is the model).
 Never start a late run because of what a week's results look like. The
 rule's defence against cherry-picking is that only an operational
 failure, recorded before any data exists, ever triggers one.
+
+## Replacing the root volume (OS upgrade)
+
+The instance's operating system comes from its AMI. To move to a newer
+one (Ubuntu 22.04 to 24.04 in 2026-12), replace the root volume in place
+with EC2's replace-root-volume task instead of building a new instance.
+The task keeps the instance ID, its network address, the instance
+profile and both data volumes, so nothing in Terraform or the Lambdas
+changes. Only the root volume is new.
+
+What meridian keeps on the root volume, and the bootstrap recreates: the
+`/etc/fstab` line for `/data/meridian`, the `meridian` and `ollama`
+users, the system ollama (0.23.1) and its unit, the `ollama-pinned` unit,
+`uv`, and `/etc/meridian/config.env`. Everything else (the repo, its
+`.venv`, uv's Python, both model stores, the pinned engine) is on the
+meridian data volume and is not touched.
+
+Specter's user data re-runs on the new root's first boot. It finds
+specter's volume by its EBS volume ID, so it cannot mount meridian's
+volume at `/data` (it picked `/dev/nvme2n1` before 2026-12, which is not
+stable on this instance). Check that before going further.
+
+The order, using the `ssm` helper from the W34 recovery above (any
+comment but the orchestrator's keeps the reaper away):
+
+1. **Before.** Start the instance and arm the backstop. As root, save to
+   `/data/meridian/maint/<date>/`: `id meridian`, `id ollama`,
+   `/etc/meridian/config.env`, `/etc/fstab`, `uname -r`, `nvidia-smi`,
+   both engines' `--version`, `ollama list` on `:11434` and `:11435`, and
+   sha256 sums of `/usr/local/bin/ollama` and every file under
+   `/usr/local/lib/ollama`. Copy those two paths there as well: they are
+   the exact control engine, restorable byte for byte.
+2. **Fingerprint.** As meridian, from the repo:
+   `uv run python scripts/env_fingerprint.py capture --out /data/meridian/maint/<date>/fingerprint-before.json`.
+   Every corpus prompt, both local models, temperature 0, twice each.
+3. **Snapshots** of the root volume and the meridian data volume.
+4. **Replace.** `aws ec2 create-replace-root-volume-task --instance-id
+   i-09453a7a969ca4ea5 --image-id <ami> --no-delete-replaced-root-volume`,
+   then poll `describe-replace-root-volume-tasks` until `succeeded`. The
+   instance reboots, which cancels the backstop: arm it again once SSM
+   answers.
+5. **Check the mounts.** `findmnt /data` must be specter's volume
+   (`lsblk -dno NAME,SERIAL` shows `vol02fb4ee2da4baf41f` on it), and
+   `/var/log/specter-bootstrap.log` must show it found the volume.
+6. **Rebuild.** As root: `mkdir -p /data/meridian && mount
+   LABEL=meridian-data /data/meridian`, then run
+   `/data/meridian/repo/scripts/ec2-bootstrap.sh` with
+   `MERIDIAN_VOLUME_ID=vol-08d8823e42d26e038` and the four
+   `MERIDIAN_UID`/`MERIDIAN_GID`/`OLLAMA_UID`/`OLLAMA_GID` values from
+   step 1. Put the saved `config.env` back. Compare the new ollama's
+   sha256 sums with step 1; if any differs, stop ollama, restore the
+   saved files and compare again. `ollama list` on both ports must match
+   step 1 digest for digest.
+7. **Fingerprint again** to `fingerprint-after.json`, then
+   `uv run python scripts/env_fingerprint.py compare before.json after.json`.
+   `identical` (exit 0) means the control group did not notice the
+   change. `changed` (exit 1) is a step in the noise floor: the
+   methodology page names the first week on the new OS and what moved.
+   `inconclusive` (exit 2) means temperature 0 was not reproducible or
+   the two captures did not run the same thing; read the report.
+8. **Rehearsal**, then stop the instance. Keep the old root volume and
+   the snapshots until the first week on the new OS has published, then
+   delete them.
+
+Rollback, any time after step 4: stop the instance, detach the new root
+volume, attach the old one (the task's `OriginalRootVolumeId`) as
+`/dev/sda1`, start. The data volumes never changed.
+
+Disclose the change whatever the fingerprint says: the first week on the
+new OS, with kernel and driver versions before and after.
+
+## Anthropic federation
+
+Meridian reaches Anthropic without an API key. The instance role and
+the provider probe's role each ask AWS STS for a signed identity token
+(`GetWebIdentityToken`, audience `https://api.anthropic.com`), and
+Anthropic exchanges it for an access token that lasts minutes
+(`meridian/anthropic_auth.py`; the probe does the same in
+`lambda/provider_probe.py`). OpenAI still uses its SSM key.
+
+One-time setup, by the owner:
+
+1. AWS, once per account: turn on IAM's "Outbound web identity
+   federation" (IAM, Account settings, or
+   `aws iam enable-outbound-web-identity-federation`) and note the issuer
+   URL (`aws iam get-outbound-web-identity-federation-info`), of the form
+   `https://<uuid>.tokens.sts.global.api.aws`.
+2. Claude Console, Workload identity, Connect workload, AWS: register
+   that issuer (discovery), create a service account in the workspace
+   the API key used, and two rules, each with `subject_prefix` set to one
+   exact role ARN (specter's instance role, and
+   `meridian-provider-probe`), audience `https://api.anthropic.com`,
+   scope `workspace:inference`. Note the organization ID, both rule IDs,
+   the service account ID and the workspace ID.
+3. `terraform.tfvars`: `anthropic_federation = { organization_id = ...,
+   workspace_id = ..., service_account_id = ..., probe_rule_id = ... }`,
+   then plan and apply. The probe switches to federation; the instance
+   role gets `sts:GetWebIdentityToken`.
+4. `/etc/meridian/config.env` on the instance: delete
+   `MERIDIAN_SECRETS_SSM_ANTHROPIC_PATH` and set
+   `ANTHROPIC_FEDERATION_RULE_ID` (the instance's rule),
+   `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` and
+   `ANTHROPIC_WORKSPACE_ID`. Never set `ANTHROPIC_API_KEY` beside them:
+   the pipeline refuses to start with both.
+
+Check it, on the instance as meridian with config.env loaded, one
+minimal request per Anthropic model and the stance classifier:
+
+```bash
+set -a; . /etc/meridian/config.env; set +a
+uv run python - <<'PY'
+import asyncio
+from meridian.anthropic_auth import anthropic_client_auth
+from meridian.config import load_config
+from meridian.runners.anthropic import AnthropicRunner
+cfg = load_config()
+ids = {r.model_id for r in cfg.runners if r.provider == "anthropic" and r.enabled}
+ids.add(cfg.stance.model_id)
+for model in sorted(ids):
+    asyncio.run(AnthropicRunner(model, **anthropic_client_auth()).prepare())
+    print("ok", model)
+PY
+```
+
+Then invoke the probe by hand ("Provider probe" above). Every Anthropic
+target must come back OK.
+
+When it fails, the token endpoint's 401 is deliberately opaque
+("Authentication failed"). The reason is in the Console's Workload
+identity page, authentication history. The usual causes: the rule's
+`subject_prefix` is not the exact role ARN, the audience differs, or the
+account setting in step 1 is off (STS then refuses with
+`OutboundWebIdentityFederationDisabledException`, which the probe pages
+as AUTH). A refused exchange halts that runner for the week, the same
+as a revoked key.
+
+Rolling back while the key still exists: put
+`MERIDIAN_SECRETS_SSM_ANTHROPIC_PATH` back in config.env, remove the
+four federation lines, and set `anthropic_federation = null`.
+
+Retiring the key, after a clean Anthropic week on federation: delete it
+in the Console, then remove `/meridian/anthropic-api-key`, its outputs
+and variables from Terraform, and the probe's `ANTHROPIC_KEY_PARAM`.
