@@ -54,6 +54,44 @@ def test_unreproducible_capture_is_inconclusive_not_a_change():
     assert report["models"]["llama3.2:3b"]["unstable"] == ["p1"]
 
 
+def test_the_same_sequence_counts_even_when_repeats_differ():
+    # llama3.2:3b on ollama 0.23.1: run 2 differs from run 1 (prompt
+    # cache), but the pattern repeats exactly in another capture.
+    before = _capture({"p1": ["a", "x"], "p2": ["b", "b"]})
+    after = _capture({"p1": ["a", "x"], "p2": ["b", "b"]})
+    report = fp.compare(before, after)
+    entry = report["models"]["llama3.2:3b"]
+    assert report["verdict"] == "identical"
+    assert entry["identical"] == 2
+    assert entry["repeats_differ"] == ["p1"]
+    assert entry["unstable"] == []
+
+
+def test_a_control_capture_makes_an_unstable_prompt_count():
+    before = _capture({"p1": ["a", "x"]})
+    control = _capture({"p1": ["a", "x"]})
+    after = _capture({"p1": ["a", "y"]})
+    report = fp.compare(before, after, control)
+    assert report["verdict"] == "changed"
+    assert report["models"]["llama3.2:3b"]["changed"] == ["p1"]
+
+
+def test_a_control_that_does_not_repeat_leaves_it_inconclusive():
+    before = _capture({"p1": ["a", "x"]})
+    control = _capture({"p1": ["a", "z"]})
+    after = _capture({"p1": ["a", "y"]})
+    report = fp.compare(before, after, control)
+    assert report["verdict"] == "inconclusive"
+    assert report["models"]["llama3.2:3b"]["unstable"] == ["p1"]
+
+
+def test_a_control_without_the_model_falls_back_to_stability():
+    before = _capture({"p1": ["a", "a"]})
+    after = _capture({"p1": ["b", "b"]})
+    report = fp.compare(before, after, {"models": {}})
+    assert report["verdict"] == "changed"
+
+
 def test_different_engine_or_digest_is_inconclusive():
     before = _capture({"p1": ["a", "a"]})
     after = _capture({"p1": ["a", "a"]}, engine_version="0.40.6")
@@ -77,3 +115,41 @@ def test_compare_exit_codes(tmp_path):
     other.write_text(json.dumps(_capture({"p1": ["b", "b"]})))
     assert fp.main(["compare", str(same), str(same)]) == 0
     assert fp.main(["compare", str(same), str(other)]) == 1
+    flaky = tmp_path / "flaky.json"
+    flaky.write_text(json.dumps(_capture({"p1": ["a", "x"]})))
+    moved = tmp_path / "moved.json"
+    moved.write_text(json.dumps(_capture({"p1": ["a", "y"]})))
+    assert fp.main(["compare", str(flaky), str(moved)]) == 2
+    assert fp.main(["compare", str(flaky), str(moved), "--control", str(flaky)]) == 1
+
+
+def test_capture_refuses_an_existing_output_before_sampling(tmp_path):
+    import asyncio
+
+    import pytest
+
+    out = tmp_path / "before.json"
+    out.write_text("{}")
+    with pytest.raises(SystemExit, match=r"REFUSED: .* exists"):
+        # Refused before load_config: no engine is needed to reach it.
+        asyncio.run(fp.capture(out=out, repeat=1, max_tokens=None, models=None))
+    assert out.read_text() == "{}"
+
+
+def test_capture_refuses_an_unwritable_folder_before_sampling(tmp_path):
+    import asyncio
+    import os
+
+    import pytest
+
+    if os.geteuid() == 0:
+        pytest.skip("root can write to a read-only folder")
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(SystemExit, match="REFUSED: cannot write"):
+            asyncio.run(fp.capture(out=folder / "before.json", repeat=1,
+                                   max_tokens=None, models=None))
+    finally:
+        folder.chmod(0o700)
