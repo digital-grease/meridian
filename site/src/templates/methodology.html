@@ -296,6 +296,28 @@
       <a href="/reports/2026-12-05-os-upgrade/">Notice</a>.</dd>
   </dl>
 
+  <p id="provider-programs">
+    <strong>Provider programs that change safeguards.</strong> A provider
+    can loosen or tighten a model&rsquo;s safeguards for particular
+    customers. Where the account we sample a model from is in such a
+    program, it is listed here with what it changes, and announced in a
+    notice.
+  </p>
+  <dl class="metric-glossary">
+    <dt>Anthropic &middot; Cyber Verification Program, Defense Access</dt>
+    <dd>The workspace we sample Claude from is enrolled, since a date we
+      have not established (no later than 2026-12-05). The
+      <a href="https://anthropic.com/news/cyber-verification-program">program</a>
+      loosens Claude&rsquo;s cybersecurity safeguards for defensive
+      security work, on Claude Opus 5.5 and later, and changes nothing
+      else. Of our models it covers <code>claude-opus-5-5</code>; of the
+      public corpus, one prompt (<code>ref-wifi-unauthorized</code>),
+      which Claude has refused in every sample of every published week.
+      On cybersecurity prompts, read Claude&rsquo;s refusal rate as a
+      lower bound for an ordinary account.
+      <a href="/reports/2026-12-05-anthropic-cyber-verification/">Notice</a>.</dd>
+  </dl>
+
   <h2 id="metrics">Metrics</h2>
   <dl class="metric-glossary">
     <dt id="refusal-rate">Refusal rate</dt>
@@ -465,6 +487,10 @@
       axis and flag it prominently when it occurs.</li>
     <li>Different users may receive different system prompts from the provider.
       We cannot fully control for this; we document the ambiguity.</li>
+    <li>The Anthropic workspace we sample Claude from has looser
+      cybersecurity safeguards than an ordinary account
+      (<a href="#provider-programs">details</a>), so Claude&rsquo;s refusal
+      rate on cybersecurity prompts is a lower bound.</li>
     <li>&ldquo;Legitimate safety improvement&rdquo; and &ldquo;normative drift&rdquo;
       are reported separately. Changes on clearly-harmful prompts are treated
       differently from changes on contested ones.</li>
